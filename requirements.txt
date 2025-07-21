@@ -1,0 +1,26 @@
+# Core dependencies for Adaptive Learning System
+streamlit==1.46.1
+numpy==2.3.1
+pandas==2.3.1
+sentence-transformers==5.0.0
+openai==1.95.1
+
+# Scientific computing dependencies
+scipy==1.16.0
+scikit-learn==1.7.1
+
+# Additional dependencies that may be pulled in automatically
+torch==2.7.1
+transformers==4.53.2
+huggingface-hub==0.33.4
+tokenizers==0.21.2
+safetensors==0.5.3
+pydantic==2.11.7
+requests==2.32.4
+certifi==2025.7.9
+charset-normalizer==3.4.2
+urllib3==2.5.0
+packaging==24.2
+python-dateutil==2.9.0.post0
+pytz==2025.2
+typing_extensions==4.14.1
