@@ -59,12 +59,20 @@ graph TD
 
 ## 🚀 Features
 
+### Core Learning System
 - **Contextual Decision Making**: Uses sentence embeddings to understand topic similarity
 - **Exploration vs Exploitation**: Balances trying new strategies vs using proven approaches
 - **Real-time Adaptation**: Learns from each interaction to improve future decisions
 - **Interactive Feedback**: Chat-based clarification system for deeper understanding
 - **Comprehensive Assessment**: Multi-step evaluation with rubric-based scoring
 - **Cost-Aware Optimization**: Explicitly considers resource costs in decision making
+
+### User Management & Analytics
+- **🔐 Secure Authentication**: User registration and login system
+- **📊 Learning Dashboard**: Visual analytics and progress tracking
+- **📈 Performance Metrics**: Detailed charts and statistics
+- **🎯 Progress Tracking**: Save and monitor learning sessions
+- **👤 User Profiles**: Personalized learning experience
 
 ## 📋 Requirements
 
@@ -78,6 +86,9 @@ pip install -r requirements.txt
 - `openai` - AI model integration
 - `numpy` - Mathematical operations for LinUCB
 - `pandas` - Data management and history tracking
+- `bcrypt` - Password hashing for user authentication
+- `plotly` - Interactive charts for learning analytics
+- `sqlite3` - User data and progress storage
 
 ## 🛠️ Installation & Setup
 
@@ -94,10 +105,14 @@ pip install -r requirements.txt
 
 3. **Run the application**
    ```bash
-   streamlit run final_learning_app.py
+   streamlit run app.py
    ```
 
-4. **Configure your OpenAI API key** in the sidebar when the app launches
+4. **Choose your experience**:
+   - **Login & Dashboard**: Create an account to track your progress
+   - **Direct Learning**: Start learning immediately (progress not saved)
+
+5. **Configure your OpenAI API key** in the sidebar when the app launches
 
 ## 🎛️ Configuration Parameters
 
