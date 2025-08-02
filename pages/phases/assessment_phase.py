@@ -19,10 +19,10 @@ def initialize_debate_session():
     if 'debate_state' not in st.session_state:
         st.session_state.debate_state = {
             # Conversation tracking
-            "current_turn": 0,  # 0-10
+            "current_turn": 0,  # 0-5
             "last_speaker": None,  # "student" | "agent" | "moderator"
             "conversation_history": [],
-            "max_turns": 10,
+            "max_turns": 5,
             
             # Student performance tracking
             "argument_quality_scores": [],
@@ -118,13 +118,31 @@ def execute_assessment_phase():
         with col2:
             _render_moderator_panel(client, concept, logger)
         
-        # Check if assessment is complete
+        # Add space before completion section  
+        st.markdown("---")
+        
+        # Assessment completion section
         assessment_state = st.session_state.debate_state
-        if assessment_state["current_turn"] >= assessment_state["max_turns"]:
-            st.success("🎉 Assessment Complete!")
-            if st.button("✅ View Final Report", type="primary"):
-                logger.info("Assessment phase completed - transitioning to final report")
-                return 'FINAL_REPORT'
+        conversation_count = len([msg for msg in st.session_state.assessment_conversation if msg["role"] == "user"])
+        
+        if conversation_count == 0:
+            st.info("💬 Share your thoughts about the topic above to begin the assessment!")
+        elif assessment_state["current_turn"] >= assessment_state["max_turns"]:
+            # Assessment complete - show final button
+            st.success("🎉 Assessment Complete! You've engaged well with the challenging questions.")
+            
+            col1, col2 = st.columns([3, 1])
+            with col1:
+                st.info("🎯 Great job working through the assessment! Ready to see your learning report?")
+            
+            with col2:
+                if st.button("✅ View Final Report", type="primary", help="Move to final report"):
+                    logger.info("Assessment phase completed - transitioning to final report")
+                    return 'FINAL_REPORT'
+        else:
+            # Assessment in progress
+            remaining_questions = assessment_state["max_turns"] - assessment_state["current_turn"]
+            st.info(f"📊 Assessment in progress... {remaining_questions} more questions to go. Keep sharing your thoughts!")
         
         return None
         
@@ -236,6 +254,11 @@ def _handle_student_input(client, concept, prompt, logger):
     """Handle student input and generate appropriate response."""
     debate_state = st.session_state.debate_state
     
+    # Safety check - don't allow input if we've reached max turns
+    if debate_state["current_turn"] >= debate_state["max_turns"]:
+        logger.warning("Attempted to handle input after max turns reached")
+        return
+    
     # Increment turn
     debate_state["current_turn"] += 1
     current_turn = debate_state["current_turn"]
@@ -264,21 +287,26 @@ def _handle_student_input(client, concept, prompt, logger):
     # Get moderator decision
     moderator_decision = _get_moderator_decision(client, concept, prompt)
     
-    # Execute the decision
-    if moderator_decision["action"] == "Continue Assessment":
-        # Continue with assessment questions
-        agent_response = _generate_assessment_response(client, concept, prompt)
-        _add_agent_response(agent_response, current_turn + 1)
-        
-    elif moderator_decision["action"] == "Provide Scaffolding":
-        # Provide scaffolding information
-        scaffolding = _generate_scaffolding(client, concept, prompt)
-        _add_agent_response(scaffolding, current_turn + 1, is_scaffolding=True)
-        
-    elif moderator_decision["action"] == "Challenge Deeper":
-        # Challenge student with deeper questions
-        challenge = _generate_deeper_challenge(client, concept, prompt)
-        _add_agent_response(challenge, current_turn + 1, is_challenge=True)
+    # Execute the decision only if we haven't reached max turns
+    next_turn = current_turn + 1
+    if next_turn <= debate_state["max_turns"]:
+        if moderator_decision["action"] == "Continue Assessment":
+            # Continue with assessment questions
+            agent_response = _generate_assessment_response(client, concept, prompt)
+            _add_agent_response(agent_response, next_turn)
+            
+        elif moderator_decision["action"] == "Provide Scaffolding":
+            # Provide scaffolding information
+            scaffolding = _generate_scaffolding(client, concept, prompt)
+            _add_agent_response(scaffolding, next_turn, is_scaffolding=True)
+            
+        elif moderator_decision["action"] == "Challenge Deeper":
+            # Challenge student with deeper questions
+            challenge = _generate_deeper_challenge(client, concept, prompt)
+            _add_agent_response(challenge, next_turn, is_challenge=True)
+    else:
+        # Assessment complete - don't add agent response
+        logger.info("Assessment complete - no agent response needed")
     
     # Update debate phase based on turn number
     _update_debate_phase()
@@ -339,11 +367,11 @@ def _get_moderator_decision(client, concept, student_input):
     debate_state = st.session_state.debate_state
     current_turn = debate_state["current_turn"]
     
-    # Basic heuristics for now
+    # Basic heuristics for now (adjusted for 5 turns)
     if current_turn <= 2:
         action = "Continue Assessment"
         reasoning = "Early in assessment - encouraging student to express their thinking"
-    elif current_turn <= 6:
+    elif current_turn <= 4:
         # Simulate some decision logic
         if len(student_input.split()) < 10:
             action = "Provide Scaffolding"
@@ -353,7 +381,7 @@ def _get_moderator_decision(client, concept, student_input):
             reasoning = "Student showing good engagement - probing for deeper understanding"
     else:
         action = "Continue Assessment"
-        reasoning = "Late in assessment - allowing student to consolidate their knowledge"
+        reasoning = "Final turn - allowing student to consolidate their knowledge"
     
     moderator_reasoning = {
         "context_analysis": f"Question {current_turn}: {len(student_input.split())} words, {_assess_response_quality(student_input)}",
@@ -506,7 +534,7 @@ def _update_debate_phase():
     
     if current_turn <= 2:
         debate_state["debate_phase"] = "exploration"
-    elif current_turn <= 8:
+    elif current_turn <= 4:
         debate_state["debate_phase"] = "analysis"
     else:
         debate_state["debate_phase"] = "synthesis"
