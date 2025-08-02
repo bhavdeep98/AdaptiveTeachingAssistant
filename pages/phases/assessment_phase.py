@@ -23,6 +23,8 @@ def initialize_debate_session():
             "last_speaker": None,  # "student" | "agent" | "moderator"
             "conversation_history": [],
             "max_turns": 5,
+            "original_max_turns": 5,  # Track original limit
+            "extensions_count": 0,  # Track how many times extended
             
             # Student performance tracking
             "argument_quality_scores": [],
@@ -128,16 +130,32 @@ def execute_assessment_phase():
         if conversation_count == 0:
             st.info("💬 Share your thoughts about the topic above to begin the assessment!")
         elif assessment_state["current_turn"] >= assessment_state["max_turns"]:
-            # Assessment complete - show final button
+            # Assessment complete - show options
             st.success("🎉 Assessment Complete! You've engaged well with the challenging questions.")
             
-            col1, col2 = st.columns([3, 1])
+            # Show extension statistics if any extensions have been used
+            if assessment_state["extensions_count"] > 0:
+                st.info(f"📊 Session extended {assessment_state['extensions_count']} time(s) • Total questions: {assessment_state['current_turn']}")
+            
+            col1, col2, col3 = st.columns([2, 1, 1])
+            
             with col1:
                 st.info("🎯 Great job working through the assessment! Ready to see your learning report?")
             
             with col2:
+                # Extend session button
+                if st.button("🔄 Extend Session", type="secondary", help="Add 5 more questions to continue the assessment"):
+                    # Extend the session
+                    assessment_state["max_turns"] += 5
+                    assessment_state["extensions_count"] += 1
+                    
+                    logger.info(f"Assessment session extended - new max_turns: {assessment_state['max_turns']}, extensions: {assessment_state['extensions_count']}")
+                    st.success(f"✨ Session extended! You now have {assessment_state['max_turns'] - assessment_state['current_turn']} more questions.")
+                    st.rerun()
+            
+            with col3:
                 if st.button("✅ View Final Report", type="primary", help="Move to final report"):
-                    logger.info("Assessment phase completed - transitioning to final report")
+                    logger.info(f"Assessment phase completed - transitioning to final report (after {assessment_state['extensions_count']} extensions)")
                     return 'FINAL_REPORT'
         else:
             # Assessment in progress
@@ -160,19 +178,19 @@ def _initialize_assessment_conversation(client, concept):
     # Generate an actual challenging position from AI
     assessment_intro = _generate_assessment_challenge(client, concept, learning_context)
     
-    # Add initial message to conversation
+    # Add initial message to conversation (turn 0 since no student response yet)
     st.session_state.assessment_conversation.append({
         "role": "agent", 
         "content": assessment_intro,
-        "turn": 1,
+        "turn": 0,
         "timestamp": datetime.now()
     })
     
-    # Update debate state
-    st.session_state.debate_state["current_turn"] = 1
+    # Update debate state (start at turn 0, will increment to 1 on first student response)
+    st.session_state.debate_state["current_turn"] = 0
     st.session_state.debate_state["last_speaker"] = "agent"
     st.session_state.debate_state["conversation_history"].append({
-        "turn": 1,
+        "turn": 0,
         "speaker": "agent",
         "content": assessment_intro,
         "timestamp": datetime.now()
@@ -185,20 +203,31 @@ def _render_assessment_interface(client, concept, logger):
     
     # Show current turn and phase
     debate_state = st.session_state.debate_state
-    st.markdown(f"**Question {debate_state['current_turn']}/{debate_state['max_turns']}** | Phase: {debate_state['debate_phase'].title()}")
+    
+    # Build header with extension info
+    phase_name = debate_state['debate_phase'].replace('_', ' ').title()
+    header = f"**Question {debate_state['current_turn']}/{debate_state['max_turns']}** | Phase: {phase_name}"
+    if debate_state.get("extensions_count", 0) > 0:
+        header += f" | Extended {debate_state['extensions_count']}x"
+    
+    st.markdown(header)
     
     # Display assessment chat history
     for message in st.session_state.assessment_conversation:
         role = message["role"]
+        turn = message.get('turn', 0)
+        
         if role == "agent":
             role_icon = "🤖"
             role_name = "Assessment Agent"
+            turn_display = "Initial Question" if turn == 0 else f"Turn {turn}"
         else:
             role_icon = "👨‍🎓"
             role_name = "You"
+            turn_display = f"Turn {turn}"
         
         with st.chat_message(role, avatar=role_icon):
-            st.markdown(f"**{role_name} (Turn {message.get('turn', '?')}):**")
+            st.markdown(f"**{role_name} ({turn_display}):**")
             st.markdown(message["content"])
     
     # Chat input for student
@@ -239,6 +268,10 @@ def _render_moderator_panel(client, concept, logger):
     progress = debate_state["current_turn"] / debate_state["max_turns"]
     st.progress(progress, text=f"Questions: {debate_state['current_turn']}/{debate_state['max_turns']}")
     
+    # Extension information
+    if debate_state["extensions_count"] > 0:
+        st.markdown(f"**Extensions Used:** {debate_state['extensions_count']} (Original: {debate_state['original_max_turns']}, Current: {debate_state['max_turns']})")
+    
     # Student engagement
     engagement = debate_state.get("engagement_level", 0.5)
     st.progress(engagement, text=f"Engagement: {engagement:.0%}")
@@ -259,7 +292,7 @@ def _handle_student_input(client, concept, prompt, logger):
         logger.warning("Attempted to handle input after max turns reached")
         return
     
-    # Increment turn
+    # Increment turn for student response only
     debate_state["current_turn"] += 1
     current_turn = debate_state["current_turn"]
     
@@ -287,23 +320,22 @@ def _handle_student_input(client, concept, prompt, logger):
     # Get moderator decision
     moderator_decision = _get_moderator_decision(client, concept, prompt)
     
-    # Execute the decision only if we haven't reached max turns
-    next_turn = current_turn + 1
-    if next_turn <= debate_state["max_turns"]:
+    # Agent responds at the same turn as the student (no turn increment for agent)
+    if current_turn <= debate_state["max_turns"]:
         if moderator_decision["action"] == "Continue Assessment":
             # Continue with assessment questions
             agent_response = _generate_assessment_response(client, concept, prompt)
-            _add_agent_response(agent_response, next_turn)
+            _add_agent_response(agent_response, current_turn)
             
         elif moderator_decision["action"] == "Provide Scaffolding":
             # Provide scaffolding information
             scaffolding = _generate_scaffolding(client, concept, prompt)
-            _add_agent_response(scaffolding, next_turn, is_scaffolding=True)
+            _add_agent_response(scaffolding, current_turn, is_scaffolding=True)
             
         elif moderator_decision["action"] == "Challenge Deeper":
             # Challenge student with deeper questions
             challenge = _generate_deeper_challenge(client, concept, prompt)
-            _add_agent_response(challenge, next_turn, is_challenge=True)
+            _add_agent_response(challenge, current_turn, is_challenge=True)
     else:
         # Assessment complete - don't add agent response
         logger.info("Assessment complete - no agent response needed")
@@ -367,11 +399,15 @@ def _get_moderator_decision(client, concept, student_input):
     debate_state = st.session_state.debate_state
     current_turn = debate_state["current_turn"]
     
-    # Basic heuristics for now (adjusted for 5 turns)
+    # Enhanced heuristics for extended sessions
+    original_max = debate_state.get("original_max_turns", 5)
+    extensions_count = debate_state.get("extensions_count", 0)
+    phase = debate_state.get("debate_phase", "exploration")
+    
     if current_turn <= 2:
         action = "Continue Assessment"
         reasoning = "Early in assessment - encouraging student to express their thinking"
-    elif current_turn <= 4:
+    elif current_turn <= min(4, original_max):
         # Simulate some decision logic
         if len(student_input.split()) < 10:
             action = "Provide Scaffolding"
@@ -379,9 +415,20 @@ def _get_moderator_decision(client, concept, student_input):
         else:
             action = "Challenge Deeper"
             reasoning = "Student showing good engagement - probing for deeper understanding"
+    elif current_turn <= original_max:
+        action = "Continue Assessment"
+        reasoning = "Original session concluding - consolidating understanding"
+    elif phase == "deep_analysis":
+        # Extended session - more sophisticated probing
+        action = "Challenge Deeper"
+        reasoning = f"Extended session (#{extensions_count}) - deep analysis phase, pushing critical thinking"
+    elif phase == "mastery_check":
+        # Very extended session - mastery verification
+        action = "Continue Assessment"
+        reasoning = f"Extended session (#{extensions_count}) - mastery check phase, validating expertise"
     else:
         action = "Continue Assessment"
-        reasoning = "Final turn - allowing student to consolidate their knowledge"
+        reasoning = "Extended session - adaptive assessment continues"
     
     moderator_reasoning = {
         "context_analysis": f"Question {current_turn}: {len(student_input.split())} words, {_assess_response_quality(student_input)}",
@@ -515,8 +562,7 @@ def _add_agent_response(response_content, turn_number, is_scaffolding=False, is_
     
     st.session_state.assessment_conversation.append(agent_message)
     
-    # Update debate state
-    debate_state["current_turn"] = turn_number
+    # Update debate state (don't increment turn - only student responses count as turns)
     debate_state["last_speaker"] = "agent"
     debate_state["conversation_history"].append({
         "turn": turn_number,
@@ -528,13 +574,19 @@ def _add_agent_response(response_content, turn_number, is_scaffolding=False, is_
 
 
 def _update_debate_phase():
-    """Update the assessment phase based on current turn."""
+    """Update the assessment phase based on current turn and extensions."""
     debate_state = st.session_state.debate_state
     current_turn = debate_state["current_turn"]
+    original_max = debate_state["original_max_turns"]
     
+    # Handle phases dynamically based on original and extended turns
     if current_turn <= 2:
         debate_state["debate_phase"] = "exploration"
-    elif current_turn <= 4:
+    elif current_turn <= min(4, original_max):
         debate_state["debate_phase"] = "analysis"
-    else:
+    elif current_turn <= original_max:
         debate_state["debate_phase"] = "synthesis"
+    elif current_turn <= original_max + 3:
+        debate_state["debate_phase"] = "deep_analysis"
+    else:
+        debate_state["debate_phase"] = "mastery_check"

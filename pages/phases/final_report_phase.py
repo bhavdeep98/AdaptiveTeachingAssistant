@@ -1,41 +1,24 @@
 import streamlit as st
-import pandas as pd
 from datetime import datetime
+from openai import OpenAI
 
 # Import utilities
 from pages.utils.logging_config import get_phase_logger
-from pages.phases.utils.scoring_utils import (
-    get_sigil_for_score, 
-    get_level_and_features, 
-    calculate_final_score_from_chat,
-    extract_score_from_assessment,
-    calculate_session_metrics,
-    display_cost_breakdown,
-    get_improvement_tips,
-    highlight_rubric_score
-)
+from pages.phases.utils.ai_functions import add_token_usage
 from pages.phases.utils.session_utils import initialize_final_report_session
-
-# Import decision engine and database
-try:
-    from decision_engine import DecisionCategory, ContextVector
-    from shared_database import UserDatabase
-except ImportError:
-    # Fallback imports are handled in main file
-    pass
 
 def execute_final_report_phase():
     """
     Execute the final report phase of the learning system.
     
     Returns:
-        str: Next state name ('WELCOME' for new concept, 'LEARNING_PHASE' for retry, None otherwise)
+        str: Next state name ('WELCOME' for new concept, None otherwise)
     """
     logger = get_phase_logger('final_report')
     logger.info("Entering final report phase")
     
     try:
-        st.header("5. 📊 Final Report")
+        st.header("4. 📋 Learning Summary & Flashcards")
         
         # Get OpenAI client from session state
         client = st.session_state.get('openai_client')
@@ -49,58 +32,29 @@ def execute_final_report_phase():
         # Initialize final report session variables
         initialize_final_report_session()
         
-        # Get rubric and acceptable score from session state (set in sidebar)
-        rubric = st.session_state.get('rubric', "100: All concepts are fully understood and can be explained with nuance.\n80: Core concepts are correct, minor details might be shaky.\n60: Some key misunderstandings remain.\n<50: Major concepts are still unclear.")
-        acceptable_score = st.session_state.get('acceptable_score', 90)
-        
-        # Calculate final score if not already done
-        if 'final_score' not in st.session_state or 'final_feedback' not in st.session_state:
-            score, final_assessment = _calculate_final_assessment(client, concept, rubric)
-            st.session_state.final_score = score
-            st.session_state.final_feedback = final_assessment
+        # Generate session summary and flashcards if not already done
+        if 'session_summary' not in st.session_state or 'flashcards' not in st.session_state:
+            summary, flashcards = _generate_session_summary_and_flashcards(client, concept)
+            st.session_state.session_summary = summary
+            st.session_state.flashcards = flashcards
         else:
-            score = st.session_state.final_score
-            final_assessment = st.session_state.final_feedback
+            summary = st.session_state.session_summary
+            flashcards = st.session_state.flashcards
         
-        # Update decision engine with feedback
-        _update_decision_engine_feedback(score)
+        # Display session summary
+        _display_session_summary(concept, summary)
         
-        # Display achievement and level information
-        _display_achievement_section(score)
+        # Display flashcards
+        _display_flashcards(flashcards)
         
-        # Display final evaluation summary
-        st.subheader("Final Evaluation Summary")
-        st.info(final_assessment)
-        
-        # Display rubric analysis
-        _display_rubric_analysis(rubric, score)
-        
-        # Save learning progress
-        _save_learning_progress(concept, score)
-        
-        # Display improvement tips
-        st.subheader("💡 Tips to Improve")
-        improvement_tip = get_improvement_tips(score)
-        if score >= 100:
-            st.success(improvement_tip)
-        elif score >= 80:
-            st.info(improvement_tip)
-        elif score >= 60:
-            st.warning(improvement_tip)
-        else:
-            st.error(improvement_tip)
-        
-        # Display cost metrics
-        _display_cost_metrics()
+        # Display session statistics
+        _display_session_stats()
         
         # Action buttons
-        next_action = _display_action_buttons(score, acceptable_score)
+        next_action = _display_action_buttons()
         if next_action:
             logger.info(f"Final report phase completed - next action: {next_action}")
             return next_action
-        
-        # Display decision history
-        _display_decision_history()
         
         return None
         
@@ -110,173 +64,232 @@ def execute_final_report_phase():
         return None
 
 
-def _calculate_final_assessment(client, concept, rubric):
-    """Calculate the final assessment score and feedback."""
+def _generate_session_summary_and_flashcards(client, concept):
+    """Generate session summary and flashcards from the learning conversation."""
     # Compile all conversations from learning and assessment phases
     all_conversations = []
     
     if st.session_state.get('learning_messages'):
         all_conversations.extend([f"Learning: {m['role']}: {m['content']}" for m in st.session_state.learning_messages])
     
-    if st.session_state.get('assessment_messages'):
-        all_conversations.extend([f"Assessment: {m['role']}: {m['content']}" for m in st.session_state.assessment_messages])
+    if st.session_state.get('assessment_conversation'):
+        all_conversations.extend([f"Assessment: {m['role']}: {m['content']}" for m in st.session_state.assessment_conversation])
     
     chat_history = "\n".join(all_conversations)
     
-    with st.spinner("Calculating final assessment..."):
-        final_assessment = calculate_final_score_from_chat(client, concept, chat_history, rubric)
+    # Generate session summary
+    with st.spinner("Generating your learning summary..."):
+        summary = _generate_summary(client, concept, chat_history)
     
-    # Extract score from assessment
-    score = extract_score_from_assessment(final_assessment)
+    # Generate flashcards
+    with st.spinner("Creating flashcards for better retention..."):
+        flashcards = _generate_flashcards(client, concept, chat_history)
     
-    return score, final_assessment
+    return summary, flashcards
 
 
-def _update_decision_engine_feedback(score):
-    """Update the decision engine with learning outcomes."""
-    if 'decision_engine' in st.session_state and st.session_state.get('history'):
-        try:
-            # Get the last decision from history
-            last_decision = st.session_state.history[-1]
-            arm_index = last_decision.get('Arm_Index', 0)
-            
-            # Calculate time spent
-            time_spent = st.session_state.get('session_start_time', 0)
-            if time_spent:
-                time_spent = int((datetime.now() - time_spent).total_seconds() / 60)
-            else:
-                time_spent = 0
-            
-            # Create proper context vector for decision engine
-            context_vector = ContextVector(
-                gpa=st.session_state.get('student_gpa', 3.0),
-                past_grades_subject=st.session_state.get('past_grades_subject', 75.0),
-                past_grades_category=st.session_state.get('past_grades_category', 75.0),
-                consecutive_days_study=st.session_state.get('consecutive_days_study', 0),
-                total_study_time=st.session_state.get('total_study_time', 0.0),
-                preferred_learning_style=st.session_state.get('preferred_learning_style', 'visual'),
-                attention_span=st.session_state.get('attention_span', 30),
-                previous_success_rate=st.session_state.get('previous_success_rate', 0.75),
-                motivation_level=st.session_state.get('motivation_level', 7),
-                time_of_day=datetime.now().hour,
-                day_of_week=datetime.now().weekday()
-            )
-            
-            # Update decision engine with feedback
-            st.session_state.decision_engine.update_with_feedback(
-                category=DecisionCategory.TEACHER_AI_DECISION,
-                arm_index=arm_index,
-                context_vector=context_vector,
-                learning_score=score,
-                cost=last_decision.get('Cost', 0.01),
-                time_spent=time_spent,
-                student_satisfaction=1.0,  # You can make this dynamic based on user feedback
-                engagement_level=1.0  # You can make this dynamic based on user feedback
-            )
-            
-            st.success("🤖 Decision engine updated with your learning outcomes!")
-            
-        except Exception as e:
-            st.warning(f"Could not update decision engine: {e}")
+def _generate_summary(client, concept, chat_history):
+    """Generate a concise summary of the learning session."""
+    system_prompt = f"""You are an educational assistant creating a learning session summary.
+
+Based on the conversation about {concept}, create a brief, engaging summary that covers:
+1. Key concepts that were discussed
+2. Important insights or "aha" moments
+3. Areas where the student showed good understanding
+4. Any misconceptions that were cleared up
+
+Keep it positive, encouraging, and focused on what was learned. Use a friendly, conversational tone.
+Make it 3-4 sentences maximum."""
+
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4-turbo",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Conversation history:\n{chat_history}\n\nCreate a summary of this learning session about {concept}."}
+            ],
+            temperature=0.7,
+            max_tokens=200
+        )
+        
+        add_token_usage(response)
+        return response.choices[0].message.content
+    except Exception as e:
+        return f"Had a great learning session about {concept}! We covered key concepts and explored different aspects through questions and discussion."
 
 
-def _display_achievement_section(score):
-    """Display sigil, level, and achievement information."""
-    sigil_icon, sigil_name, sigil_desc = get_sigil_for_score(score)
-    level, level_name, unlocked_features = get_level_and_features(score)
+def _generate_flashcards(client, concept, chat_history):
+    """Generate flashcards from the learning conversation."""
+    system_prompt = f"""You are an educational assistant creating flashcards for retention.
+
+Based on the conversation about {concept}, create 5-7 flashcards covering the most important concepts, definitions, or insights that came up.
+
+Format each flashcard as:
+FRONT: [Question or prompt]
+BACK: [Answer or explanation]
+
+Focus on:
+- Key definitions that were discussed
+- Important concepts that were explained
+- Practical examples that were mentioned
+- "Why" or "how" questions that test understanding
+
+Make the fronts concise questions and the backs clear, helpful answers."""
+
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4-turbo",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Conversation history:\n{chat_history}\n\nCreate flashcards from this learning session about {concept}."}
+            ],
+            temperature=0.7,
+            max_tokens=600
+        )
+        
+        add_token_usage(response)
+        flashcard_text = response.choices[0].message.content
+        
+        # Parse flashcards into list of dictionaries
+        flashcards = []
+        lines = flashcard_text.split('\n')
+        current_front = ""
+        current_back = ""
+        
+        for line in lines:
+            line = line.strip()
+            if line.startswith("FRONT:"):
+                current_front = line.replace("FRONT:", "").strip()
+            elif line.startswith("BACK:"):
+                current_back = line.replace("BACK:", "").strip()
+                if current_front and current_back:
+                    flashcards.append({"front": current_front, "back": current_back})
+                    current_front = ""
+                    current_back = ""
+        
+        return flashcards
+        
+    except Exception as e:
+        # Fallback flashcards
+        return [
+            {"front": f"What is {concept}?", "back": f"A key concept we explored in today's learning session."},
+            {"front": f"Why is {concept} important?", "back": "We discussed its relevance and applications during our conversation."}
+        ]
+
+
+def _display_session_summary(concept, summary):
+    """Display the session summary."""
+    st.subheader("📝 Session Summary")
+    st.success(f"**{concept} - Learning Session Complete!**")
+    st.info(summary)
+
+
+def _display_flashcards(flashcards):
+    """Display flashcards for review."""
+    st.subheader("🎴 Flashcards for Review")
+    st.markdown("Review these key concepts to help remember what you learned:")
     
-    st.markdown(f"# {sigil_icon} {sigil_name}")
-    st.info(sigil_desc)
-    st.caption(f"(You earned this for your performance on this concept. Score: {score}%)")
-
-    st.subheader(f"🎮 Your Level: {level} — {level_name}")
-    st.markdown("**Unlocked Features:**")
-    for feat in unlocked_features:
-        st.markdown(f"- {feat}")
-    st.caption("Unlock higher levels by mastering more concepts!")
-
-    # Olympiad Level Exams unlock
-    if level >= 3:
-        st.success("🎯 You have unlocked access to curated, manually verified Olympiad Level Exams!")
-        st.button("View Olympiad Level Exams (Coming Soon)", disabled=True)
-    else:
-        st.info("Reach Silver level or higher to unlock access to curated Olympiad Level Exams!")
-
-
-def _display_rubric_analysis(rubric, score):
-    """Display rubric explanation with highlighted score band."""
-    st.subheader("📝 Evaluation Rubric & Analysis")
-    st.markdown("Your answers are evaluated using the following rubric. The feedback and score you receive are based on these criteria:")
+    if not flashcards:
+        st.info("No flashcards generated from this session.")
+        return
     
-    highlighted_lines = highlight_rubric_score(rubric, score)
+    # Initialize flashcard state
+    if 'current_flashcard' not in st.session_state:
+        st.session_state.current_flashcard = 0
+    if 'show_answer' not in st.session_state:
+        st.session_state.show_answer = False
     
-    for line in highlighted_lines:
-        st.markdown(line, unsafe_allow_html=True)
+    # Display current flashcard
+    current_card = flashcards[st.session_state.current_flashcard]
     
-    st.caption("The highlighted band above shows where your score fits in the rubric.")
-
-
-def _save_learning_progress(concept, score):
-    """Save learning progress to the database."""
-    if st.session_state.get('authenticated') and st.session_state.get('username'):
-        try:
-            db = UserDatabase()
-            time_spent = st.session_state.get('session_start_time', 0)
-            if time_spent:
-                time_spent = int((datetime.now() - time_spent).total_seconds() / 60)
-            else:
-                time_spent = 0
-            
-            success = db.save_learning_progress(
-                st.session_state.username, 
-                concept, 
-                score, 
-                time_spent
-            )
-            if success:
-                st.success("✅ Your learning progress has been saved!")
-            else:
-                st.warning("⚠️ Could not save progress. Please try again.")
-        except Exception as e:
-            st.error(f"Error saving progress: {e}")
-
-
-def _display_cost_metrics():
-    """Display cost metrics and token usage."""
-    st.subheader("💰 Cost Metrics for This Session")
+    st.markdown(f"**Card {st.session_state.current_flashcard + 1} of {len(flashcards)}**")
     
-    metrics = calculate_session_metrics()
+    # Card container
+    with st.container():
+        st.markdown("### Question:")
+        st.markdown(f"**{current_card['front']}**")
+        
+        if st.session_state.show_answer:
+            st.markdown("### Answer:")
+            st.info(current_card['back'])
+        
+        # Card controls
+        col1, col2, col3, col4 = st.columns([1, 1, 1, 2])
+        
+        with col1:
+            if st.button("⬅️ Previous") and st.session_state.current_flashcard > 0:
+                st.session_state.current_flashcard -= 1
+                st.session_state.show_answer = False
+                st.rerun()
+        
+        with col2:
+            if st.button("Show Answer" if not st.session_state.show_answer else "Hide Answer"):
+                st.session_state.show_answer = not st.session_state.show_answer
+                st.rerun()
+        
+        with col3:
+            if st.button("➡️ Next") and st.session_state.current_flashcard < len(flashcards) - 1:
+                st.session_state.current_flashcard += 1
+                st.session_state.show_answer = False
+                st.rerun()
+        
+        with col4:
+            st.markdown(f"*{len(flashcards)} cards total*")
+
+
+def _display_session_stats():
+    """Display basic session statistics."""
+    st.subheader("📊 Session Statistics")
     
-    # Display decision engine costs
-    if st.session_state.get('history'):
-        st.metric("Total Cost (Model Reward System)", f"${metrics['total_decision_cost']:.2f}")
-        display_cost_breakdown()
+    # Calculate basic stats
+    learning_messages = len([msg for msg in st.session_state.get('learning_messages', []) if msg['role'] == 'user'])
+    assessment_messages = len([msg for msg in st.session_state.get('assessment_conversation', []) if msg['role'] == 'user'])
+    
+    # Get assessment extension info
+    extensions_used = 0
+    total_questions = 0
+    if 'debate_state' in st.session_state:
+        extensions_used = st.session_state.debate_state.get('extensions_count', 0)
+        total_questions = st.session_state.debate_state.get('current_turn', 0)
+    
+    # Display stats
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        st.metric("Learning Questions", learning_messages)
+    
+    with col2:
+        st.metric("Assessment Questions", total_questions)
+        if extensions_used > 0:
+            st.caption(f"Extended {extensions_used} time(s)")
+    
+    with col3:
+        # Calculate session duration
+        session_start = st.session_state.get('session_start_time')
+        if session_start:
+            duration_minutes = int((datetime.now() - session_start).total_seconds() / 60)
+            st.metric("Session Duration", f"{duration_minutes} min")
+        else:
+            st.metric("Session Duration", "N/A")
 
-    # Display OpenAI API costs
-    st.markdown(f"**OpenAI API Token Usage:**  ")
-    st.markdown(f"- Prompt tokens: `{metrics['prompt_tokens']}`  ")
-    st.markdown(f"- Completion tokens: `{metrics['completion_tokens']}`  ")
-    st.metric("OpenAI API Cost (gpt-4-turbo)", f"${metrics['openai_cost']:.4f}")
-    st.caption("Pricing: $0.01/1K prompt tokens, $0.03/1K completion tokens (gpt-4-turbo, June 2024)")
 
-
-def _display_action_buttons(score, acceptable_score):
+def _display_action_buttons():
     """Display action buttons and return next state."""
-    if score < acceptable_score:
-        if st.button("Continue Learning This Concept"):
-            return 'LEARNING_PHASE'  # Loop back to refine
-
-    if st.button("Learn a New Concept"):
-        st.session_state.last_feedback_summary = ""
-        return 'WELCOME'
+    st.markdown("---")
+    st.subheader("What's Next?")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        if st.button("🎯 Learn a New Concept", type="primary", use_container_width=True):
+            # Clean up session state for new concept
+            for key in ['learning_messages', 'assessment_conversation', 'debate_state', 
+                       'session_summary', 'flashcards', 'current_flashcard', 'show_answer']:
+                if key in st.session_state:
+                    del st.session_state[key]
+            return 'WELCOME'
+    
+    with col2:
+        st.markdown("*More features coming soon!*")
     
     return None
-
-
-def _display_decision_history():
-    """Display decision engine history."""
-    st.divider()
-    st.subheader("Decision History")
-    if st.session_state.get('history'):
-        df = pd.DataFrame(st.session_state.history).set_index('Turn')
-        st.dataframe(df)

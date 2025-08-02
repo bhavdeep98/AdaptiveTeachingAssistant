@@ -7,7 +7,8 @@ import streamlit as st
 from typing import Optional, Dict, Any
 from pages.utils.logging_config import get_phase_logger
 from pages.phases.concept_categories import get_concept_categories, get_subject_names, get_topics_for_subject
-from pages.phases.material_upload import handle_material_upload
+# Temporarily commented out material upload functionality
+# from pages.phases.material_upload import handle_material_upload
 
 def execute_concept_selection_phase() -> Optional[str]:
     """
@@ -29,41 +30,41 @@ def execute_concept_selection_phase() -> Optional[str]:
                 'web_links': [],
                 'selected_concept': None
             }
-            logger.info("Initialized concept materials session state")
         
-        # Create tabs for different input methods
-        tab1, tab2 = st.tabs(["📚 Curated Concepts", "📁 Upload Materials"])
+        # Temporarily removed material upload tabs - showing only curated concepts
+        # Original tabs: tab1, tab2 = st.tabs(["📚 Curated Concepts", "📁 Upload Materials"])
         
-        with tab1:
-            logger.info("Displaying curated concepts tab")
-            st.subheader("Select from Curated Learning Topics")
-            
-            # Get concept categories
-            concept_categories = get_concept_categories()
-            
-            # Display concept selection
-            selected_category = st.selectbox("Choose a subject area:", get_subject_names())
-            
-            if selected_category:
-                logger.info(f"User selected category: {selected_category}")
-                topics = get_topics_for_subject(selected_category)
-                
-                selected_concept = st.selectbox(
-                    f"Select a {selected_category} topic:",
-                    topics
-                )
-                
-                if selected_concept:
-                    st.session_state.concept_materials['selected_concept'] = selected_concept
-                    st.success(f"✅ Selected: {selected_concept}")
-                    logger.info(f"User selected concept: {selected_concept}")
+        # Curated concepts section (was previously tab1)
+        logger.info("Displaying curated concepts")
+        st.subheader("Select from Curated Learning Topics")
         
-        with tab2:
-            logger.info("Displaying material upload tab")
-            uploaded_files = handle_material_upload()
+        # Get concept categories
+        concept_categories = get_concept_categories()
+        
+        # Display concept selection
+        selected_category = st.selectbox("Choose a subject area:", get_subject_names())
+        
+        if selected_category:
+            logger.info(f"User selected category: {selected_category}")
+            topics = get_topics_for_subject(selected_category)
             
-            if uploaded_files:
-                st.session_state.concept_materials['uploaded_files'] = uploaded_files
+            selected_concept = st.selectbox(
+                f"Select a {selected_category} topic:",
+                topics
+            )
+            
+            if selected_concept:
+                st.session_state.concept_materials['selected_concept'] = selected_concept
+                st.success(f"✅ Selected: {selected_concept}")
+                logger.info(f"User selected concept: {selected_concept}")
+        
+        # Temporarily commented out material upload tab
+        # with tab2:
+        #     logger.info("Displaying material upload tab")
+        #     uploaded_files = handle_material_upload()
+        #     
+        #     if uploaded_files:
+        #         st.session_state.concept_materials['uploaded_files'] = uploaded_files
         
         # Start learning button
         if st.session_state.concept_materials['selected_concept']:
