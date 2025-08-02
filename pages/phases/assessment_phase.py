@@ -1,0 +1,512 @@
+import streamlit as st
+import numpy as np
+from datetime import datetime
+from openai import OpenAI
+from sentence_transformers import SentenceTransformer
+
+# Import utilities
+from pages.utils.logging_config import get_phase_logger
+from pages.phases.utils.ai_functions import add_token_usage
+from pages.phases.utils.session_utils import initialize_assessment_session
+
+def initialize_debate_session():
+    """Initialize enhanced session state variables for the debate-based assessment."""
+    
+    # Basic assessment variables
+    initialize_assessment_session()
+    
+    # Debate state management
+    if 'debate_state' not in st.session_state:
+        st.session_state.debate_state = {
+            # Conversation tracking
+            "current_turn": 0,  # 0-10
+            "last_speaker": None,  # "student" | "agent" | "moderator"
+            "conversation_history": [],
+            "max_turns": 10,
+            
+            # Student performance tracking
+            "argument_quality_scores": [],
+            "engagement_level": 0.5,  # 0-1 scale
+            "topic_mastery_progression": [],
+            
+            # Assessment flow
+            "debate_phase": "exploration",  # "exploration" | "analysis" | "synthesis"
+            "key_concepts_covered": [],
+            "misconceptions_identified": [],
+            
+            # Teacher moderator
+            "moderator_decisions": [],
+            "moderator_reasoning": [],
+        }
+    
+    # Bandit learning state
+    if 'bandit_state' not in st.session_state:
+        # Initialize basic bandit state without sentence transformer for now
+        n_arms = 3  # 3 teaching interventions
+        n_features = 384 + 6  # Default sentence transformer dimension + 6 custom features
+        
+        st.session_state.bandit_state = {
+            "actions": ["Continue Assessment", "Provide Scaffolding", "Challenge Deeper"],
+            "n_arms": n_arms,
+            "n_features": n_features,
+            "alpha": 1.0,  # Exploration parameter
+            "A_matrices": [np.identity(n_features) for _ in range(n_arms)],
+            "b_vectors": [np.zeros(n_features) for _ in range(n_arms)],
+            "action_history": [],
+            "context_history": [],
+            "rewards": [],
+        }
+        
+    # Initialize sentence transformer separately with error handling
+    if 'embed_model' not in st.session_state:
+        try:
+            st.session_state.embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+        except Exception as e:
+            st.warning(f"Could not load sentence transformer model: {e}")
+            st.session_state.embed_model = None
+    
+    # Assessment conversation messages
+    if 'assessment_conversation' not in st.session_state:
+        st.session_state.assessment_conversation = []
+    
+    if 'assessment_conversation_started' not in st.session_state:
+        st.session_state.assessment_conversation_started = False
+
+def execute_assessment_phase():
+    """
+    Execute the debate-based assessment phase of the learning system.
+    
+    Returns:
+        str: Next state name ('FINAL_REPORT' if assessment complete, None otherwise)
+    """
+    logger = get_phase_logger('assessment')
+    logger.info("Entering debate-based assessment phase")
+    
+    try:
+        # Get concept first
+        concept = st.session_state.current_concept
+        logger.info(f"Assessment for concept: {concept}")
+        
+        st.header("3. 🎯 Knowledge Gap Assessment")
+        
+        # Display the topic being assessed
+        st.markdown(f"### 📚 **Topic:** {concept}")
+        st.markdown("I'll challenge your understanding with different perspectives to see how well you grasp the concept.")
+        st.markdown("---")
+        
+        # Get OpenAI client from session state
+        client = st.session_state.get('openai_client')
+        if not client:
+            st.error("Please enter your OpenAI API key in the sidebar to continue.")
+            st.stop()
+        
+        # Initialize assessment session variables
+        initialize_debate_session()
+        
+        # Start assessment if not already started
+        if not st.session_state.assessment_conversation_started:
+            _initialize_assessment_conversation(client, concept)
+            st.session_state.assessment_conversation_started = True
+            logger.info("Assessment conversation started")
+        
+        # Two-column layout
+        col1, col2 = st.columns([2, 1])
+        
+        with col1:
+            _render_assessment_interface(client, concept, logger)
+        
+        with col2:
+            _render_moderator_panel(client, concept, logger)
+        
+        # Check if assessment is complete
+        assessment_state = st.session_state.debate_state
+        if assessment_state["current_turn"] >= assessment_state["max_turns"]:
+            st.success("🎉 Assessment Complete!")
+            if st.button("✅ View Final Report", type="primary"):
+                logger.info("Assessment phase completed - transitioning to final report")
+                return 'FINAL_REPORT'
+        
+        return None
+        
+    except Exception as e:
+        logger.error(f"Error in assessment phase: {e}")
+        st.error("An error occurred in the assessment phase. Please refresh the page.")
+        return None
+
+
+def _initialize_assessment_conversation(client, concept):
+    """Initialize the assessment with a challenging question or position."""
+    # Get context from learning phase
+    learning_context = _get_learning_context()
+    
+    # Generate an actual challenging position from AI
+    assessment_intro = _generate_assessment_challenge(client, concept, learning_context)
+    
+    # Add initial message to conversation
+    st.session_state.assessment_conversation.append({
+        "role": "agent", 
+        "content": assessment_intro,
+        "turn": 1,
+        "timestamp": datetime.now()
+    })
+    
+    # Update debate state
+    st.session_state.debate_state["current_turn"] = 1
+    st.session_state.debate_state["last_speaker"] = "agent"
+    st.session_state.debate_state["conversation_history"].append({
+        "turn": 1,
+        "speaker": "agent",
+        "content": assessment_intro,
+        "timestamp": datetime.now()
+    })
+
+
+def _render_assessment_interface(client, concept, logger):
+    """Render the left column assessment interface."""
+    st.markdown("### 💬 Assessment Conversation")
+    
+    # Show current turn and phase
+    debate_state = st.session_state.debate_state
+    st.markdown(f"**Question {debate_state['current_turn']}/{debate_state['max_turns']}** | Phase: {debate_state['debate_phase'].title()}")
+    
+    # Display assessment chat history
+    for message in st.session_state.assessment_conversation:
+        role = message["role"]
+        if role == "agent":
+            role_icon = "🤖"
+            role_name = "Assessment Agent"
+        else:
+            role_icon = "👨‍🎓"
+            role_name = "You"
+        
+        with st.chat_message(role, avatar=role_icon):
+            st.markdown(f"**{role_name} (Turn {message.get('turn', '?')}):**")
+            st.markdown(message["content"])
+    
+    # Chat input for student
+    if debate_state["current_turn"] < debate_state["max_turns"]:
+        if prompt := st.chat_input("Share your thoughts and reasoning..."):
+            _handle_student_input(client, concept, prompt, logger)
+            st.rerun()
+
+
+def _render_moderator_panel(client, concept, logger):
+    """Render the right column moderator panel."""
+    st.markdown("### 🎓 Assessment Analysis")
+    
+    debate_state = st.session_state.debate_state
+    
+    # Show current moderator decision if available
+    if debate_state["moderator_reasoning"]:
+        with st.container():
+            st.markdown("#### 🧠 Teaching Decision")
+            latest_reasoning = debate_state["moderator_reasoning"][-1]
+            
+            st.markdown("**Student Analysis:**")
+            st.markdown(latest_reasoning.get("context_analysis", "Analyzing response..."))
+            
+            st.markdown("**Teaching Strategy:**")
+            st.markdown(f"🎯 {latest_reasoning.get('action', 'Deciding approach...')}")
+            
+            st.markdown("**Reasoning:**")
+            st.markdown(latest_reasoning.get("reasoning", "Processing..."))
+            
+            if "confidence" in latest_reasoning:
+                st.progress(latest_reasoning["confidence"], text=f"Confidence: {latest_reasoning['confidence']:.0%}")
+    
+    # Show assessment progress
+    st.markdown("#### 📊 Assessment Progress")
+    
+    # Question progress
+    progress = debate_state["current_turn"] / debate_state["max_turns"]
+    st.progress(progress, text=f"Questions: {debate_state['current_turn']}/{debate_state['max_turns']}")
+    
+    # Student engagement
+    engagement = debate_state.get("engagement_level", 0.5)
+    st.progress(engagement, text=f"Engagement: {engagement:.0%}")
+    
+    # Concepts explored
+    if debate_state["key_concepts_covered"]:
+        st.markdown("**Concepts Explored:**")
+        for concept_covered in debate_state["key_concepts_covered"]:
+            st.markdown(f"• {concept_covered}")
+
+
+def _handle_student_input(client, concept, prompt, logger):
+    """Handle student input and generate appropriate response."""
+    debate_state = st.session_state.debate_state
+    
+    # Increment turn
+    debate_state["current_turn"] += 1
+    current_turn = debate_state["current_turn"]
+    
+    # Add student message
+    student_message = {
+        "role": "user",
+        "content": prompt,
+        "turn": current_turn,
+        "timestamp": datetime.now()
+    }
+    st.session_state.assessment_conversation.append(student_message)
+    
+    # Update conversation history
+    debate_state["conversation_history"].append({
+        "turn": current_turn,
+        "speaker": "student",
+        "content": prompt,
+        "timestamp": datetime.now()
+    })
+    
+    debate_state["last_speaker"] = "student"
+    
+    logger.info(f"Student input (turn {current_turn}): {prompt[:100]}...")
+    
+    # Get moderator decision
+    moderator_decision = _get_moderator_decision(client, concept, prompt)
+    
+    # Execute the decision
+    if moderator_decision["action"] == "Continue Assessment":
+        # Continue with assessment questions
+        agent_response = _generate_assessment_response(client, concept, prompt)
+        _add_agent_response(agent_response, current_turn + 1)
+        
+    elif moderator_decision["action"] == "Provide Scaffolding":
+        # Provide scaffolding information
+        scaffolding = _generate_scaffolding(client, concept, prompt)
+        _add_agent_response(scaffolding, current_turn + 1, is_scaffolding=True)
+        
+    elif moderator_decision["action"] == "Challenge Deeper":
+        # Challenge student with deeper questions
+        challenge = _generate_deeper_challenge(client, concept, prompt)
+        _add_agent_response(challenge, current_turn + 1, is_challenge=True)
+    
+    # Update debate phase based on turn number
+    _update_debate_phase()
+
+
+def _get_learning_context():
+    """Get context from the learning phase for debate continuity."""
+    learning_context = ""
+    if st.session_state.get('learning_messages'):
+        recent_messages = st.session_state.learning_messages[-3:]  # Last 3 messages
+        learning_context = "\n".join([f"{m['role']}: {m['content']}" for m in recent_messages])
+    return learning_context
+
+
+def _generate_assessment_challenge(client, concept, learning_context):
+    """Generate an AI-powered initial assessment challenge."""
+    try:
+        system_prompt = f"""You are an expert teacher assessing a student's understanding of {concept}.
+
+Your goal is to present a thoughtful question or challenging perspective that will reveal how well the student truly understands this concept.
+
+Based on this learning context from previous conversations:
+{learning_context}
+
+Create an engaging opening assessment that:
+- Presents a specific scenario, question, or perspective about {concept}
+- Challenges their thinking without being intimidating
+- Is designed to reveal their depth of understanding
+- Feels natural and conversational
+- Ends with a clear question for them to respond to
+
+Keep it engaging and focused on assessment, not debate. Make it 2-3 sentences maximum."""
+        
+        response = client.chat.completions.create(
+            model="gpt-4-turbo",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Create an assessment challenge for {concept}"}
+            ],
+            temperature=0.7,
+            max_tokens=200
+        )
+        
+        add_token_usage(response)
+        return response.choices[0].message.content
+        
+    except Exception as e:
+        # Fallback if AI generation fails
+        return f"""Great! Now I'd like to assess your understanding of **{concept}**. 
+
+Let me start with a challenging scenario: Can you think of a situation where {concept} might not work as expected or where there might be limitations? 
+
+Share your thoughts and reasoning with me! 🤔"""
+
+
+def _get_moderator_decision(client, concept, student_input):
+    """Get teaching decision using basic heuristics (placeholder for bandit)."""
+    debate_state = st.session_state.debate_state
+    current_turn = debate_state["current_turn"]
+    
+    # Basic heuristics for now
+    if current_turn <= 2:
+        action = "Continue Assessment"
+        reasoning = "Early in assessment - encouraging student to express their thinking"
+    elif current_turn <= 6:
+        # Simulate some decision logic
+        if len(student_input.split()) < 10:
+            action = "Provide Scaffolding"
+            reasoning = "Student response seems brief - offering supportive framework"
+        else:
+            action = "Challenge Deeper"
+            reasoning = "Student showing good engagement - probing for deeper understanding"
+    else:
+        action = "Continue Assessment"
+        reasoning = "Late in assessment - allowing student to consolidate their knowledge"
+    
+    moderator_reasoning = {
+        "context_analysis": f"Question {current_turn}: {len(student_input.split())} words, {_assess_response_quality(student_input)}",
+        "action": action,
+        "reasoning": reasoning,
+        "confidence": np.random.uniform(0.7, 0.95),  # Placeholder confidence
+        "timestamp": datetime.now()
+    }
+    
+    # Store the reasoning
+    debate_state["moderator_decisions"].append(action)
+    debate_state["moderator_reasoning"].append(moderator_reasoning)
+    
+    return moderator_reasoning
+
+
+def _assess_response_quality(student_input):
+    """Simple heuristic to assess response quality."""
+    word_count = len(student_input.split())
+    if word_count < 5:
+        return "very brief response"
+    elif word_count < 15:
+        return "brief but engaged"
+    elif word_count < 30:
+        return "detailed response"
+    else:
+        return "very detailed response"
+
+
+def _generate_assessment_response(client, concept, student_input):
+    """Generate agent response for continuing the assessment."""
+    system_prompt = f"""You are an expert teacher assessing a student's understanding of {concept}. Your role:
+- Ask follow-up questions based on their response
+- Present different scenarios or perspectives to test their understanding
+- Probe for deeper reasoning and evidence
+- Keep responses conversational and encouraging
+- Focus on revealing knowledge gaps or confirming understanding
+- Length: 2-3 sentences maximum
+
+Student's response: {student_input}
+
+Generate a thoughtful follow-up that continues assessing their understanding of {concept}."""
+    
+    response = client.chat.completions.create(
+        model="gpt-4-turbo",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": student_input}
+        ],
+        temperature=0.7,
+        max_tokens=150
+    )
+    
+    add_token_usage(response)
+    return response.choices[0].message.content
+
+
+def _generate_scaffolding(client, concept, student_input):
+    """Generate scaffolding information to help the student."""
+    system_prompt = f"""You are a helpful teacher providing scaffolding for a student struggling with {concept}.
+
+Provide a brief, supportive explanation or framework that helps them build their argument. Include:
+- A key concept or definition
+- A helpful framework for thinking
+- Encouragement to try again
+
+Keep it to 2-3 sentences and be supportive.
+
+Student's response that needs support: {student_input}"""
+    
+    response = client.chat.completions.create(
+        model="gpt-4-turbo",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": student_input}
+        ],
+        temperature=0.5,
+        max_tokens=150
+    )
+    
+    add_token_usage(response)
+    return response.choices[0].message.content
+
+
+def _generate_deeper_challenge(client, concept, student_input):
+    """Generate a deeper challenge to push student thinking."""
+    system_prompt = f"""You are an expert teacher pushing a student to think more rigorously about {concept}.
+
+The student gave a reasonable response, but you want to challenge them to go deeper. Ask a probing question that:
+- Requests evidence or examples
+- Challenges assumptions
+- Asks for alternative perspectives
+- Pushes for more rigorous reasoning
+
+Keep it to 1-2 questions maximum.
+
+Student's response to challenge: {student_input}"""
+    
+    response = client.chat.completions.create(
+        model="gpt-4-turbo",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": student_input}
+        ],
+        temperature=0.6,
+        max_tokens=150
+    )
+    
+    add_token_usage(response)
+    return response.choices[0].message.content
+
+
+def _add_agent_response(response_content, turn_number, is_scaffolding=False, is_challenge=False):
+    """Add agent response to the debate."""
+    debate_state = st.session_state.debate_state
+    
+    # Determine response type for display
+    response_type = "🤖"
+    if is_scaffolding:
+        response_type = "📚"
+    elif is_challenge:
+        response_type = "🎯"
+    
+    agent_message = {
+        "role": "agent",
+        "content": f"{response_type} {response_content}",
+        "turn": turn_number,
+        "timestamp": datetime.now(),
+        "type": "scaffolding" if is_scaffolding else "challenge" if is_challenge else "debate"
+    }
+    
+    st.session_state.assessment_conversation.append(agent_message)
+    
+    # Update debate state
+    debate_state["current_turn"] = turn_number
+    debate_state["last_speaker"] = "agent"
+    debate_state["conversation_history"].append({
+        "turn": turn_number,
+        "speaker": "agent",
+        "content": response_content,
+        "timestamp": datetime.now(),
+        "type": agent_message["type"]
+    })
+
+
+def _update_debate_phase():
+    """Update the assessment phase based on current turn."""
+    debate_state = st.session_state.debate_state
+    current_turn = debate_state["current_turn"]
+    
+    if current_turn <= 2:
+        debate_state["debate_phase"] = "exploration"
+    elif current_turn <= 8:
+        debate_state["debate_phase"] = "analysis"
+    else:
+        debate_state["debate_phase"] = "synthesis"
