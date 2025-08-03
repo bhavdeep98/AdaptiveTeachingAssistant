@@ -13,7 +13,13 @@ def initialize_session_variables():
     
     # Core session variables (if not already initialized)
     if 'embed_model' not in st.session_state:
-        st.session_state.embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+        try:
+            # Try to load the model with progress indicator for Streamlit Cloud
+            with st.spinner("Loading AI models (first time may take a moment)..."):
+                st.session_state.embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+        except Exception as e:
+            st.warning(f"Could not load embedding model: {e}. Some features may be limited.")
+            st.session_state.embed_model = None
     
     if 'history' not in st.session_state:
         st.session_state.history = []

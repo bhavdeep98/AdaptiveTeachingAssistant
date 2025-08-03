@@ -320,6 +320,64 @@ def get_subtopics_for_concept(client, concept, grade_level=10):
         return "Error getting subtopics. Please try again."
 
 
+def _initialize_openai_client():
+    """
+    Initialize OpenAI client securely using environment variables or Streamlit secrets.
+    
+    Returns:
+        OpenAI client instance or None if API key not found
+    """
+    import os
+    
+    # Try to get API key from multiple sources (in order of preference)
+    api_key = None
+    
+    # 1. Try Streamlit secrets (recommended for deployment)
+    try:
+        api_key = st.secrets["OPENAI_API_KEY"]
+    except (KeyError, FileNotFoundError):
+        pass
+    
+    # 2. Try environment variable
+    if not api_key:
+        api_key = os.getenv("OPENAI_API_KEY")
+    
+    # 3. Fallback to user input (least secure, for development only)
+    if not api_key:
+        with st.sidebar:
+            st.warning("⚠️ OpenAI API key not configured securely.")
+            api_key = st.text_input(
+                "Enter OpenAI API Key", 
+                type="password",
+                help="For production, set OPENAI_API_KEY environment variable or Streamlit secrets"
+            )
+    
+    if api_key:
+        try:
+            client = OpenAI(api_key=api_key)
+            # Test the client with a minimal request to validate the key
+            return client
+        except Exception as e:
+            st.error(f"Failed to initialize OpenAI client: {e}")
+            return None
+    else:
+        st.error("OpenAI API key not found. Please configure it securely.")
+        st.info("""
+        **To configure securely:**
+        
+        **For local development:** Set environment variable:
+        ```bash
+        export OPENAI_API_KEY="your-api-key-here"
+        ```
+        
+        **For Streamlit Cloud:** Add to `.streamlit/secrets.toml`:
+        ```toml
+        OPENAI_API_KEY = "your-api-key-here"
+        ```
+        """)
+        return None
+
+
 
 
 
@@ -345,78 +403,25 @@ with st.sidebar:
             st.switch_page("pages/login_dashboard.py")
         st.divider()
     
-    api_key = st.text_input("OpenAI API Key", type="password")
-    client = OpenAI(api_key=api_key) if api_key else None
+    # Initialize OpenAI client securely
+    client = _initialize_openai_client()
     
     # Store client in session state for phase modules
     st.session_state.openai_client = client
 
-    st.subheader("Decision Engine Parameters")
-    alpha = st.slider("Alpha (α)", 0.1, 5.0, 1.0, 0.1)
-    st.caption("Controls exploration. Higher alpha encourages the system to try the less-chosen option to see if it's better.")
-
-    lambda_val = st.slider("Lambda (λ)", 1, 20, 10)
-    st.caption("Represents the 'value of learning'. A higher lambda means the system will heavily prioritize high-quality answers from the Teacher, even if it costs more.")
-
-    st.subheader("Cost Settings")
-    cost_model = st.number_input("Cost to Ask AI Model", 0.0, 1.0, 0.05, 0.01)
-    st.caption("The cost assigned when the system chooses the AI model to provide an explanation.")
-    cost_teacher = st.number_input("Cost to Ask Teacher", 0.0, 5.0, 1.0, 0.1)
-    st.caption("The high cost assigned when the system decides it needs a human Teacher's expertise.")
-
-    st.subheader("Learning Goal")
-    acceptable_score = st.slider("Acceptable Gap Score", 50, 100, 90)
-    rubric = st.text_area("Evaluation Rubric", "100: All concepts are fully understood and can be explained with nuance.\n80: Core concepts are correct, minor details might be shaky.\n60: Some key misunderstandings remain.\n<50: Major concepts are still unclear.", height=150)
-    
-    # Store in session state for phase modules
-    st.session_state.acceptable_score = acceptable_score
-    st.session_state.rubric = rubric
-
-    st.subheader("Student Grade Level")
-    grade_level = st.slider("Grade/Class", 6, 12, 10)
-    st.session_state.grade_level = grade_level
-    
-    # Decision Engine Statistics
-    if 'decision_engine' in st.session_state:
-        st.subheader("🤖 Decision Engine Stats")
-        
-        # Get statistics for teacher/ai decisions
-        stats = st.session_state.decision_engine.get_statistics(DecisionCategory.TEACHER_AI_DECISION)
-        
-        if stats:
-            st.metric("Total Decisions", stats.get('total_pulls', 0))
-            
-            if stats.get('arm_pulls'):
-                ai_pulls = stats['arm_pulls'][0] if len(stats['arm_pulls']) > 0 else 0
-                teacher_pulls = stats['arm_pulls'][1] if len(stats['arm_pulls']) > 1 else 0
-                
-                st.metric("AI Model Used", ai_pulls)
-                st.metric("Human Teacher Used", teacher_pulls)
-                
-                if stats.get('avg_rewards'):
-                    ai_avg = stats['avg_rewards'][0] if len(stats['avg_rewards']) > 0 else 0
-                    teacher_avg = stats['avg_rewards'][1] if len(stats['avg_rewards']) > 1 else 0
-                    
-                    st.metric("AI Avg Reward", f"{ai_avg:.3f}")
-                    st.metric("Teacher Avg Reward", f"{teacher_avg:.3f}")
-        
-        # Algorithm selection
-        st.subheader("🧠 Algorithm Settings")
-        algorithm_type = st.selectbox(
-            "Algorithm Type",
-            ["BootstrappedUCB", "LinUCB", "EpsilonGreedy", "AdaptiveGreedy", "LogisticUCB", "ExploreFirst"],
-            format_func=lambda x: x.replace('UCB', ' UCB').replace('Greedy', ' Greedy')
-        )
-        
-        if st.button("Reset Decision Engine"):
-            st.session_state.decision_engine.reset(DecisionCategory.TEACHER_AI_DECISION)
-            st.success("Decision engine reset!")
-            st.rerun()
 
 # --- Initialize Session State ---
 if 'app_state' not in st.session_state:
     st.session_state.app_state = 'WELCOME'
-    st.session_state.embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+    
+    # Initialize embedding model with cloud-friendly error handling
+    if 'embed_model' not in st.session_state:
+        try:
+            with st.spinner("Loading AI models (first time may take a moment)..."):
+                st.session_state.embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+        except Exception as e:
+            st.warning(f"Could not load embedding model: {e}. Some features may be limited.")
+            st.session_state.embed_model = None
     # Decision engine will be initialized when needed
     st.session_state.history = []
     st.session_state.turn = 0

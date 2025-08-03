@@ -39,6 +39,9 @@ users.db
 .env.test.local
 .env.production.local
 
+# Streamlit secrets
+.streamlit/secrets.toml
+
 # IDE
 .vscode/
 .idea/

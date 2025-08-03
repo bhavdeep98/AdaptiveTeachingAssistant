@@ -126,8 +126,12 @@ def execute_learning_phase():
                                 username
                             )
                             if saved_file:
-                                st.success(f"💾 Conversation saved to {saved_file}")
-                                logger.info(f"Conversation saved to {saved_file}")
+                                if saved_file == "session_storage":
+                                    st.success("💾 Conversation saved to session storage")
+                                    logger.info("Conversation saved to session storage")
+                                else:
+                                    st.success(f"💾 Conversation saved to {saved_file}")
+                                    logger.info(f"Conversation saved to {saved_file}")
                         
                         logger.info("Learning phase completed - transitioning to assessment")
                         return 'GAP_ASSESSMENT'

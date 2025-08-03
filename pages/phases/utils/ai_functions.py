@@ -137,8 +137,14 @@ def add_token_usage(response):
 
 
 def save_conversation_to_file(conversation_id, concept, messages, username=""):
-    """Saves the learning conversation to a local file."""
+    """Saves the learning conversation to a local file (if possible)."""
     try:
+        # Check if running on Streamlit Cloud (no persistent file system)
+        if _is_streamlit_cloud():
+            # Store in session state instead of file system
+            _save_to_session_state(conversation_id, concept, messages, username)
+            return "session_storage"
+        
         # Create conversations directory if it doesn't exist
         conversations_dir = "conversations"
         if not os.path.exists(conversations_dir):
@@ -166,8 +172,32 @@ Conversation:
         
         return filename
     except Exception as e:
-        st.error(f"Error saving conversation: {e}")
-        return None
+        # Fallback to session storage if file saving fails
+        _save_to_session_state(conversation_id, concept, messages, username)
+        return "session_storage"
+
+
+def _is_streamlit_cloud():
+    """Check if running on Streamlit Cloud."""
+    import os
+    # Streamlit Cloud sets this environment variable
+    return os.getenv("STREAMLIT_SHARING_MODE") is not None or os.getenv("STREAMLIT_CLOUD") is not None
+
+
+def _save_to_session_state(conversation_id, concept, messages, username):
+    """Save conversation to session state as fallback."""
+    if 'saved_conversations' not in st.session_state:
+        st.session_state.saved_conversations = []
+    
+    conversation_data = {
+        'id': conversation_id,
+        'concept': concept,
+        'messages': messages,
+        'username': username,
+        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    }
+    
+    st.session_state.saved_conversations.append(conversation_data)
 
 
 def get_feynman_explanation(client, concept, previous_feedback="", grade_level=10):
