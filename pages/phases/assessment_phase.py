@@ -239,48 +239,43 @@ def _render_assessment_interface(client, concept, logger):
 
 def _render_moderator_panel(client, concept, logger):
     """Render the right column moderator panel."""
-    st.markdown("### 🎓 Assessment Analysis")
-    
-    debate_state = st.session_state.debate_state
-    
-    # Show current moderator decision if available
-    if debate_state["moderator_reasoning"]:
-        with st.container():
-            st.markdown("#### 🧠 Teaching Decision")
-            latest_reasoning = debate_state["moderator_reasoning"][-1]
-            
-            st.markdown("**Student Analysis:**")
-            st.markdown(latest_reasoning.get("context_analysis", "Analyzing response..."))
-            
-            st.markdown("**Teaching Strategy:**")
-            st.markdown(f"🎯 {latest_reasoning.get('action', 'Deciding approach...')}")
-            
-            st.markdown("**Reasoning:**")
-            st.markdown(latest_reasoning.get("reasoning", "Processing..."))
-            
-            if "confidence" in latest_reasoning:
-                st.progress(latest_reasoning["confidence"], text=f"Confidence: {latest_reasoning['confidence']:.0%}")
-    
-    # Show assessment progress
-    st.markdown("#### 📊 Assessment Progress")
-    
-    # Question progress
-    progress = debate_state["current_turn"] / debate_state["max_turns"]
-    st.progress(progress, text=f"Questions: {debate_state['current_turn']}/{debate_state['max_turns']}")
-    
-    # Extension information
-    if debate_state["extensions_count"] > 0:
-        st.markdown(f"**Extensions Used:** {debate_state['extensions_count']} (Original: {debate_state['original_max_turns']}, Current: {debate_state['max_turns']})")
-    
-    # Student engagement
-    engagement = debate_state.get("engagement_level", 0.5)
-    st.progress(engagement, text=f"Engagement: {engagement:.0%}")
-    
-    # Concepts explored
-    if debate_state["key_concepts_covered"]:
-        st.markdown("**Concepts Explored:**")
-        for concept_covered in debate_state["key_concepts_covered"]:
-            st.markdown(f"• {concept_covered}")
+    # Create a scrollable container for the assessment analysis
+    with st.container(height=600):
+        st.markdown("### 🎓 Assessment Analysis")
+        
+        debate_state = st.session_state.debate_state
+        
+        # Show current moderator decision if available
+        if debate_state["moderator_reasoning"]:
+            with st.container():
+                st.markdown("#### 🧠 Teaching Decision")
+                latest_reasoning = debate_state["moderator_reasoning"][-1]
+                
+                st.markdown("**Student Analysis:**")
+                st.markdown(latest_reasoning.get("context_analysis", "Analyzing response..."))
+                
+                st.markdown("**Teaching Strategy:**")
+                st.markdown(f"🎯 {latest_reasoning.get('action', 'Deciding approach...')}")
+                
+                st.markdown("**Reasoning:**")
+                st.markdown(latest_reasoning.get("reasoning", "Processing..."))
+        
+        # Show assessment progress
+        st.markdown("#### 📊 Assessment Progress")
+        
+        # Question progress
+        progress = debate_state["current_turn"] / debate_state["max_turns"]
+        st.progress(progress, text=f"Questions: {debate_state['current_turn']}/{debate_state['max_turns']}")
+        
+        # Extension information
+        if debate_state["extensions_count"] > 0:
+            st.markdown(f"**Extensions Used:** {debate_state['extensions_count']} (Original: {debate_state['original_max_turns']}, Current: {debate_state['max_turns']})")
+        
+        # Concepts explored
+        if debate_state["key_concepts_covered"]:
+            st.markdown("**Concepts Explored:**")
+            for concept_covered in debate_state["key_concepts_covered"]:
+                st.markdown(f"• {concept_covered}")
 
 
 def _handle_student_input(client, concept, prompt, logger):
@@ -395,7 +390,7 @@ Share your thoughts and reasoning with me! 🤔"""
 
 
 def _get_moderator_decision(client, concept, student_input):
-    """Get teaching decision using basic heuristics (placeholder for bandit)."""
+    """Get teaching decision using enhanced context-aware heuristics."""
     debate_state = st.session_state.debate_state
     current_turn = debate_state["current_turn"]
     
@@ -404,37 +399,39 @@ def _get_moderator_decision(client, concept, student_input):
     extensions_count = debate_state.get("extensions_count", 0)
     phase = debate_state.get("debate_phase", "exploration")
     
+    # Get conversation context
+    conversation_history = st.session_state.get('assessment_conversation', [])
+    response_quality = _assess_response_quality(student_input)
+    word_count = len(student_input.split())
+    
+    # Generate detailed, context-aware reasoning
     if current_turn <= 2:
         action = "Continue Assessment"
-        reasoning = "Early in assessment - encouraging student to express their thinking"
+        reasoning = f"Early exploration of {concept} understanding. Student provided {word_count} words showing {response_quality}. Building baseline understanding through continued questioning to establish knowledge foundation."
     elif current_turn <= min(4, original_max):
-        # Simulate some decision logic
-        if len(student_input.split()) < 10:
+        if word_count < 10:
             action = "Provide Scaffolding"
-            reasoning = "Student response seems brief - offering supportive framework"
+            reasoning = f"Student's {word_count}-word response on {concept} indicates they may need support. Providing scaffolding to help them articulate their thinking more clearly and build confidence in their understanding."
         else:
             action = "Challenge Deeper"
-            reasoning = "Student showing good engagement - probing for deeper understanding"
+            reasoning = f"Student demonstrated {response_quality} engagement with {concept} concepts. Pushing deeper with challenging questions to test conceptual boundaries and reveal potential knowledge gaps."
     elif current_turn <= original_max:
         action = "Continue Assessment"
-        reasoning = "Original session concluding - consolidating understanding"
+        reasoning = f"Approaching end of core assessment for {concept}. Consolidating student's demonstrated understanding while checking for any remaining misconceptions before completing initial evaluation."
     elif phase == "deep_analysis":
-        # Extended session - more sophisticated probing
         action = "Challenge Deeper"
-        reasoning = f"Extended session (#{extensions_count}) - deep analysis phase, pushing critical thinking"
+        reasoning = f"Extended session #{extensions_count} - deep analysis phase. Student has shown sustained engagement with {concept}. Applying rigorous questioning to test mastery and critical thinking capabilities."
     elif phase == "mastery_check":
-        # Very extended session - mastery verification
         action = "Continue Assessment"
-        reasoning = f"Extended session (#{extensions_count}) - mastery check phase, validating expertise"
+        reasoning = f"Extended session #{extensions_count} - mastery verification. Validating student's expertise in {concept} through comprehensive questioning while maintaining supportive assessment environment."
     else:
         action = "Continue Assessment"
-        reasoning = "Extended session - adaptive assessment continues"
+        reasoning = f"Extended assessment continues. Adapting to student's learning pace while maintaining focus on {concept} understanding. Current response shows {response_quality} - adjusting approach accordingly."
     
     moderator_reasoning = {
-        "context_analysis": f"Question {current_turn}: {len(student_input.split())} words, {_assess_response_quality(student_input)}",
+        "context_analysis": f"Turn {current_turn}/{debate_state['max_turns']}: {word_count} words, {response_quality}, {phase} phase",
         "action": action,
         "reasoning": reasoning,
-        "confidence": np.random.uniform(0.7, 0.95),  # Placeholder confidence
         "timestamp": datetime.now()
     }
     
