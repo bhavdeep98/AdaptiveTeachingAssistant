@@ -57,6 +57,9 @@ def initialize_debate_session():
             "action_history": [],
             "context_history": [],
             "rewards": [],
+            "topic_adherence": [],
+            "off_topic_count": 0,
+            "redirections": []
         }
         
     # Initialize sentence transformer separately with error handling
@@ -276,6 +279,23 @@ def _render_moderator_panel(client, concept, logger):
             st.markdown("**Concepts Explored:**")
             for concept_covered in debate_state["key_concepts_covered"]:
                 st.markdown(f"• {concept_covered}")
+        
+        # Topic adherence tracking
+        st.markdown("#### 🎯 Topic Focus")
+        bandit_state = st.session_state.bandit_state
+        
+        if bandit_state["topic_adherence"]:
+            on_topic_count = bandit_state["topic_adherence"].count(True)
+            total_checks = len(bandit_state["topic_adherence"])
+            adherence_rate = on_topic_count / total_checks if total_checks > 0 else 1.0
+            
+            st.progress(adherence_rate, text=f"On-topic: {adherence_rate:.0%}")
+            st.markdown(f"**Off-topic attempts:** {bandit_state['off_topic_count']}")
+            
+            if bandit_state["redirections"]:
+                st.markdown(f"**Redirections made:** {len(bandit_state['redirections'])}")
+        else:
+            st.markdown("Topic tracking will begin with first response.")
 
 
 def _handle_student_input(client, concept, prompt, logger):
@@ -312,8 +332,11 @@ def _handle_student_input(client, concept, prompt, logger):
     
     logger.info(f"Student input (turn {current_turn}): {prompt[:100]}...")
     
-    # Get moderator decision
-    moderator_decision = _get_moderator_decision(client, concept, prompt)
+    # Check topic adherence first
+    topic_check = _check_assessment_topic_adherence(client, concept, prompt)
+    
+    # Get moderator decision (includes topic adherence)
+    moderator_decision = _get_moderator_decision(client, concept, prompt, topic_check)
     
     # Agent responds at the same turn as the student (no turn increment for agent)
     if current_turn <= debate_state["max_turns"]:
@@ -365,7 +388,7 @@ Create an engaging opening assessment that:
 - Feels natural and conversational
 - Ends with a clear question for them to respond to
 
-Keep it engaging and focused on assessment, not debate. Make it 2-3 sentences maximum."""
+IMPORTANT: Keep your response to exactly 60-80 words. End with a complete question. Stay within this limit to avoid being cut off."""
         
         response = client.chat.completions.create(
             model="gpt-4-turbo",
@@ -374,7 +397,7 @@ Keep it engaging and focused on assessment, not debate. Make it 2-3 sentences ma
                 {"role": "user", "content": f"Create an assessment challenge for {concept}"}
             ],
             temperature=0.7,
-            max_tokens=200
+            max_tokens=100
         )
         
         add_token_usage(response)
@@ -389,10 +412,64 @@ Let me start with a challenging scenario: Can you think of a situation where {co
 Share your thoughts and reasoning with me! 🤔"""
 
 
-def _get_moderator_decision(client, concept, student_input):
+def _check_assessment_topic_adherence(client, concept, student_input):
+    """Check if student assessment response is related to the main topic."""
+    try:
+        system_prompt = f"""You are analyzing whether a student's assessment response is related to the topic: {concept}.
+
+Respond with only 'ON_TOPIC' or 'OFF_TOPIC' followed by a confidence score (0.0-1.0).
+
+Consider related if the response:
+- Directly discusses {concept}
+- Provides examples or applications of {concept}
+- Shows reasoning about {concept}
+- Addresses the assessment question about {concept}
+- Makes connections to {concept} concepts
+
+Consider off-topic if the response:
+- Discusses completely unrelated subjects
+- Avoids the {concept} question entirely
+- Goes on personal tangents unrelated to {concept}
+- Provides irrelevant examples not connected to {concept}
+
+Student response: {student_input}
+
+Format: ON_TOPIC 0.9 or OFF_TOPIC 0.8"""
+
+        response = client.chat.completions.create(
+            model="gpt-4-turbo",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": student_input}
+            ],
+            temperature=0.3,
+            max_tokens=20
+        )
+        
+        add_token_usage(response)
+        result = response.choices[0].message.content.strip()
+        
+        if "ON_TOPIC" in result:
+            return {"is_on_topic": True, "confidence": 0.9}
+        else:
+            return {"is_on_topic": False, "confidence": 0.8}
+            
+    except Exception as e:
+        # Default to on-topic if checking fails
+        return {"is_on_topic": True, "confidence": 0.5}
+
+
+def _get_moderator_decision(client, concept, student_input, topic_check=None):
     """Get teaching decision using enhanced context-aware heuristics."""
     debate_state = st.session_state.debate_state
+    bandit_state = st.session_state.bandit_state
     current_turn = debate_state["current_turn"]
+    
+    # Record topic adherence if provided
+    if topic_check:
+        bandit_state["topic_adherence"].append(topic_check["is_on_topic"])
+        if not topic_check["is_on_topic"]:
+            bandit_state["off_topic_count"] += 1
     
     # Enhanced heuristics for extended sessions
     original_max = debate_state.get("original_max_turns", 5)
@@ -404,34 +481,47 @@ def _get_moderator_decision(client, concept, student_input):
     response_quality = _assess_response_quality(student_input)
     word_count = len(student_input.split())
     
-    # Generate detailed, context-aware reasoning
-    if current_turn <= 2:
+    # Generate concise, context-aware reasoning
+    # Generate detailed, context-aware reasoning based on topic adherence
+    if topic_check and not topic_check["is_on_topic"]:
         action = "Continue Assessment"
-        reasoning = f"Early exploration of {concept} understanding. Student provided {word_count} words showing {response_quality}. Building baseline understanding through continued questioning to establish knowledge foundation."
+        reasoning = f"Student went off-topic from {concept}. Redirecting assessment back to main subject."
+        bandit_state["redirections"].append({
+            "turn": current_turn,
+            "input": student_input[:50] + "...",
+            "timestamp": datetime.now()
+        })
+    elif current_turn <= 2:
+        action = "Continue Assessment"
+        reasoning = f"Early {concept} exploration. {word_count} words, {response_quality}. Building baseline understanding."
     elif current_turn <= min(4, original_max):
         if word_count < 10:
             action = "Provide Scaffolding"
-            reasoning = f"Student's {word_count}-word response on {concept} indicates they may need support. Providing scaffolding to help them articulate their thinking more clearly and build confidence in their understanding."
+            reasoning = f"Brief {word_count}-word response on {concept}. Providing support to build confidence."
         else:
             action = "Challenge Deeper"
-            reasoning = f"Student demonstrated {response_quality} engagement with {concept} concepts. Pushing deeper with challenging questions to test conceptual boundaries and reveal potential knowledge gaps."
+            reasoning = f"{response_quality.title()} {concept} engagement. Testing conceptual boundaries with deeper questions."
     elif current_turn <= original_max:
         action = "Continue Assessment"
-        reasoning = f"Approaching end of core assessment for {concept}. Consolidating student's demonstrated understanding while checking for any remaining misconceptions before completing initial evaluation."
+        reasoning = f"Core {concept} assessment concluding. Consolidating understanding, checking for misconceptions."
     elif phase == "deep_analysis":
         action = "Challenge Deeper"
-        reasoning = f"Extended session #{extensions_count} - deep analysis phase. Student has shown sustained engagement with {concept}. Applying rigorous questioning to test mastery and critical thinking capabilities."
+        reasoning = f"Extended session #{extensions_count}. Deep analysis phase - testing {concept} mastery."
     elif phase == "mastery_check":
         action = "Continue Assessment"
-        reasoning = f"Extended session #{extensions_count} - mastery verification. Validating student's expertise in {concept} through comprehensive questioning while maintaining supportive assessment environment."
+        reasoning = f"Extended session #{extensions_count}. Mastery verification for {concept} expertise."
     else:
         action = "Continue Assessment"
-        reasoning = f"Extended assessment continues. Adapting to student's learning pace while maintaining focus on {concept} understanding. Current response shows {response_quality} - adjusting approach accordingly."
+        reasoning = f"Extended assessment. {response_quality.title()} response - adapting to learning pace."
+    
+    # Include topic adherence in context analysis
+    topic_status = "on-topic" if not topic_check or topic_check["is_on_topic"] else "OFF-TOPIC"
     
     moderator_reasoning = {
-        "context_analysis": f"Turn {current_turn}/{debate_state['max_turns']}: {word_count} words, {response_quality}, {phase} phase",
+        "context_analysis": f"Turn {current_turn}/{debate_state['max_turns']}: {word_count} words, {response_quality}, {topic_status}, {phase} phase",
         "action": action,
         "reasoning": reasoning,
+        "topic_adherence": topic_check,
         "timestamp": datetime.now()
     }
     
@@ -458,12 +548,14 @@ def _assess_response_quality(student_input):
 def _generate_assessment_response(client, concept, student_input):
     """Generate agent response for continuing the assessment."""
     system_prompt = f"""You are an expert teacher assessing a student's understanding of {concept}. Your role:
-- Ask follow-up questions based on their response
-- Present different scenarios or perspectives to test their understanding
-- Probe for deeper reasoning and evidence
+- Ask follow-up questions based on their response about {concept} ONLY
+- Present different scenarios or perspectives to test their understanding of {concept}
+- Probe for deeper reasoning and evidence related to {concept}
 - Keep responses conversational and encouraging
-- Focus on revealing knowledge gaps or confirming understanding
-- Length: 2-3 sentences maximum
+- Focus on revealing knowledge gaps or confirming understanding of {concept}
+- STAY FOCUSED ON {concept} - redirect if they go off-topic
+
+IMPORTANT: Keep your response to exactly 40-60 words. End with a complete sentence or question. Stay within this limit to avoid being cut off.
 
 Student's response: {student_input}
 
@@ -476,7 +568,7 @@ Generate a thoughtful follow-up that continues assessing their understanding of 
             {"role": "user", "content": student_input}
         ],
         temperature=0.7,
-        max_tokens=150
+        max_tokens=80
     )
     
     add_token_usage(response)
@@ -487,12 +579,13 @@ def _generate_scaffolding(client, concept, student_input):
     """Generate scaffolding information to help the student."""
     system_prompt = f"""You are a helpful teacher providing scaffolding for a student struggling with {concept}.
 
-Provide a brief, supportive explanation or framework that helps them build their argument. Include:
-- A key concept or definition
-- A helpful framework for thinking
-- Encouragement to try again
+Provide a brief, supportive explanation or framework that helps them build their argument about {concept}. Include:
+- A key concept or definition related to {concept}
+- A helpful framework for thinking about {concept}
+- Encouragement to try again with {concept}
+- STAY FOCUSED ON {concept} - do not discuss unrelated topics
 
-Keep it to 2-3 sentences and be supportive.
+IMPORTANT: Keep your response to exactly 50-70 words. End with a complete sentence. Stay within this limit to avoid being cut off.
 
 Student's response that needs support: {student_input}"""
     
@@ -503,7 +596,7 @@ Student's response that needs support: {student_input}"""
             {"role": "user", "content": student_input}
         ],
         temperature=0.5,
-        max_tokens=150
+        max_tokens=90
     )
     
     add_token_usage(response)
@@ -514,13 +607,14 @@ def _generate_deeper_challenge(client, concept, student_input):
     """Generate a deeper challenge to push student thinking."""
     system_prompt = f"""You are an expert teacher pushing a student to think more rigorously about {concept}.
 
-The student gave a reasonable response, but you want to challenge them to go deeper. Ask a probing question that:
-- Requests evidence or examples
-- Challenges assumptions
-- Asks for alternative perspectives
-- Pushes for more rigorous reasoning
+The student gave a reasonable response about {concept}, but you want to challenge them to go deeper. Ask a probing question that:
+- Requests evidence or examples related to {concept}
+- Challenges assumptions about {concept}
+- Asks for alternative perspectives on {concept}
+- Pushes for more rigorous reasoning about {concept}
+- STAY FOCUSED ON {concept} - do not explore unrelated topics
 
-Keep it to 1-2 questions maximum.
+IMPORTANT: Keep your response to exactly 30-50 words. End with a complete question. Stay within this limit to avoid being cut off.
 
 Student's response to challenge: {student_input}"""
     
@@ -531,7 +625,7 @@ Student's response to challenge: {student_input}"""
             {"role": "user", "content": student_input}
         ],
         temperature=0.6,
-        max_tokens=150
+        max_tokens=70
     )
     
     add_token_usage(response)

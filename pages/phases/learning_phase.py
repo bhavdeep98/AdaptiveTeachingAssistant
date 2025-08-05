@@ -39,6 +39,18 @@ def execute_learning_phase():
         # Initialize session variables for learning phase
         initialize_session_variables()
         
+        # Initialize learning bandit state
+        if 'learning_bandit_state' not in st.session_state:
+            st.session_state.learning_bandit_state = {
+                "actions": ["Direct Teaching", "Indirect Teaching"],
+                "decisions": [],
+                "reasoning": [],
+                "current_method": None,
+                "topic_adherence": [],
+                "off_topic_count": 0,
+                "redirections": []
+            }
+        
         # Process uploaded materials and web links for context
         materials_context = ""
         if 'concept_materials' in st.session_state:
@@ -70,29 +82,14 @@ def execute_learning_phase():
         
         # Display chat interface only if conversation has started
         if st.session_state.conversation_started:
-            st.markdown(f"### 💬 Chat with Your Teacher on {concept}")
+            # Two-column layout for learning interface
+            col1, col2 = st.columns([2, 1])
             
-            # Display chat history
-            for message in st.session_state.learning_messages:
-                with st.chat_message(message["role"]):
-                    st.markdown(message["content"])
+            with col1:
+                _render_learning_interface(client, concept, logger)
             
-            # Chat input
-            if prompt := st.chat_input("Share your thoughts, ask questions, or let me know how you're feeling..."):
-                st.session_state.learning_messages.append({"role": "user", "content": prompt})
-                with st.chat_message("user"):
-                    st.markdown(prompt)
-                
-                logger.info(f"User input: {prompt[:100]}...")
-                
-                # Get AI response focused on student's materials
-                with st.chat_message("assistant"):
-                    with st.spinner("Thinking..."):
-                        response_content = _generate_ai_response(client, concept, prompt)
-                        st.markdown(response_content)
-                
-                st.session_state.learning_messages.append({"role": "assistant", "content": response_content})
-                logger.info("AI response generated and added to conversation")
+            with col2:
+                _render_teaching_panel(client, concept, logger)
         
         # Assessment option only shows if conversation has started
         if st.session_state.conversation_started:
@@ -192,30 +189,31 @@ def _start_conversation_with_strategy(client, concept, materials_context, strate
 
 def _generate_study_plan_intro(client, concept, materials_context):
     """Generate introduction for study plan strategy."""
-    system_prompt = f"""You are a friendly teacher creating a personalized study plan for a student wanting to learn {concept}.
+    system_prompt = f"""You are a professional teacher creating a structured study plan for a student learning {concept}.
 
-Create a structured study plan that:
-- Breaks down {concept} into logical, manageable sections
-- Suggests a learning sequence (what to learn first, second, etc.)
-- Includes practical exercises or examples for each section
-- Takes into account any uploaded materials they have
-- Is encouraging and not overwhelming
+Teaching approach:
+- Present a clear, organized learning plan
+- Break content into logical learning sequences
+- Use academic but accessible language
+- Structure information professionally
+- Provide educational guidance
+- Be encouraging but maintain teacher authority
 
-Keep it conversational and friendly. End by asking which part they'd like to start with."""
+IMPORTANT: Keep your response to exactly 120-150 words. End with a complete sentence. Stay within this limit to avoid being cut off."""
 
     materials_context_prompt = ""
     if materials_context and materials_context != "No additional materials provided.":
-        materials_context_prompt = f"\n\nThe student has provided these materials: {materials_context}\nIncorporate insights from their materials into the study plan."
+        materials_context_prompt = f"\n\nThe student has provided these materials: {materials_context}\nReference them naturally."
 
     try:
         response = client.chat.completions.create(
             model="gpt-4-turbo",
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Create a study plan for learning {concept}.{materials_context_prompt}"}
+                {"role": "user", "content": f"Create a structured study plan for learning {concept}.{materials_context_prompt}"}
             ],
             temperature=0.7,
-            max_tokens=500
+            max_tokens=180
         )
         
         add_token_usage(response)
@@ -223,44 +221,44 @@ Keep it conversational and friendly. End by asking which part they'd like to sta
         
     except Exception as e:
         # Fallback if AI generation fails
-        return f"""Great choice! Let's create a study plan for **{concept}**! 📋
+        return f"""Let's create a structured learning plan for **{concept}**.
 
-Here's how I suggest we break this down:
+Here's the recommended learning sequence:
+1. Foundational concepts and definitions
+2. Core principles and mechanisms
+3. Practical applications and examples
+4. Advanced topics and problem-solving
 
-**Phase 1:** Understanding the Basics
-**Phase 2:** Core Concepts & Examples  
-**Phase 3:** Practical Applications
-**Phase 4:** Advanced Topics & Practice
-
-Which phase would you like to start with? Or do you have any specific areas you're most curious about? 😊"""
+Which section would you like to begin with?"""
 
 
 def _generate_deep_dive_intro(client, concept, materials_context):
     """Generate introduction for deep dive strategy."""
-    system_prompt = f"""You are a friendly teacher starting a comprehensive explanation of {concept}.
+    system_prompt = f"""You are a knowledgeable teacher beginning a comprehensive lesson on {concept}.
 
-Begin with a deep, engaging explanation that:
-- Starts with the fundamental concepts
-- Uses clear, relatable examples
-- Builds understanding step by step
-- Is detailed but not overwhelming
-- Encourages questions and interaction
+Teaching approach:
+- Start with fundamental concepts and clear definitions
+- Build understanding systematically
+- Use relevant examples to illustrate key points
+- Maintain professional but engaging tone
+- Provide thorough explanations
+- Check for student understanding
 
-Keep it conversational and engaging. This should feel like the start of a thorough but friendly lesson."""
+IMPORTANT: Keep your response to exactly 120-150 words. End with a complete sentence. Stay within this limit to avoid being cut off."""
 
     materials_context_prompt = ""
     if materials_context and materials_context != "No additional materials provided.":
-        materials_context_prompt = f"\n\nThe student has provided these materials: {materials_context}\nReference their materials naturally in your explanation."
+        materials_context_prompt = f"\n\nThe student has provided these materials: {materials_context}\nReference them naturally."
 
     try:
         response = client.chat.completions.create(
             model="gpt-4-turbo",
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Start a comprehensive explanation of {concept}.{materials_context_prompt}"}
+                {"role": "user", "content": f"Begin comprehensive instruction on {concept}.{materials_context_prompt}"}
             ],
             temperature=0.7,
-            max_tokens=500
+            max_tokens=180
         )
         
         add_token_usage(response)
@@ -268,80 +266,353 @@ Keep it conversational and engaging. This should feel like the start of a thorou
         
     except Exception as e:
         # Fallback if AI generation fails
-        return f"""Perfect! Let's dive deep into **{concept}**! 🔍
+        return f"""Let's begin our comprehensive study of **{concept}**.
 
-Let me start by explaining the fundamental concepts behind {concept}...
+I'll start by explaining the fundamental concepts and then build upon them systematically.
 
-*[This would normally contain a detailed AI-generated explanation, but I'm having trouble generating one right now. Feel free to ask me any specific questions about {concept} and I'll do my best to give you thorough answers!]*
+*[I'm currently unable to generate the full explanation, but I'm ready to provide detailed instruction on any specific aspect you'd like to explore.]*
 
-What aspect would you like me to explain first? 😊"""
+What particular aspect of {concept} would you like to focus on first?"""
 
 
 def _generate_question_mode_intro(concept, materials_context):
     """Generate introduction for question-driven learning."""
     materials_note = ""
     if materials_context and materials_context != "No additional materials provided.":
-        materials_note = "I can see you've uploaded some materials, so I can reference those in my answers too! "
+        materials_note = "I see you've provided learning materials - I'll incorporate them into our discussion as appropriate. "
     
-    return f"""Hey! 👋 Ready to explore **{concept}** together!
+    return f"""Welcome to our question-driven learning session on **{concept}**.
 
-{materials_note}I'm here to answer any questions you have - no question is too basic or too complex!
+{materials_note}This approach allows you to guide our discussion based on your curiosity and learning needs. Please feel free to ask any questions, from basic concepts to advanced applications.
 
-What would you like to know about {concept}? Ask me anything that comes to mind! 🤔
+What would you like to know about {concept}?
 
-Some ideas to get you started:
-• What exactly is {concept}?
+Some possible starting points:
+• What is {concept} and why is it important?
 • How does {concept} work in practice?
-• What are some real-world examples?
-• What's the most important thing to understand about {concept}?
+• What are the key principles underlying {concept}?
+• What real-world applications does {concept} have?
 
-What's your first question? 😊"""
+What questions do you have?"""
 
 
 def _generate_teacher_introduction(concept, materials_context):
     """Generate the initial teacher introduction message."""
     if materials_context and materials_context != "No additional materials provided.":
-        teacher_intro = f"""Hey! 👋 I'm here to help you understand **{concept}**. I can see you've uploaded some materials - that's great! 
+        teacher_intro = f"""Welcome to our learning session on **{concept}**. I've reviewed the materials you provided and will incorporate them into our instruction as appropriate.
 
-Let me start with a simple example to get us going. Think of this like we're just chatting about something you're curious about.
+I'm here to guide your understanding through structured teaching approaches tailored to your learning needs.
 
-What's one thing about {concept} that you'd like to understand better? Or should I start with a basic example? 😊"""
+What aspect of {concept} would you like to focus on first, or would you prefer me to begin with fundamental concepts?"""
     else:
         # For curated concepts without uploaded materials
-        teacher_intro = f"""Hey! 👋 I'm here to help you understand **{concept}**. 
+        teacher_intro = f"""Welcome to our learning session on **{concept}**.
 
-Let me start with a simple example to get us going. Think of this like we're just chatting about something you're curious about.
+I'm here to provide comprehensive instruction using various teaching methods to ensure you develop a strong understanding of this topic.
 
-What's one thing about {concept} that you'd like to understand better? Or should I start with a basic example? 😊"""
+What would you like to learn about {concept} first, or shall I begin with the foundational concepts?"""
     
     return teacher_intro
 
 
-def _generate_ai_response(client, concept, user_prompt):
-    """Generate AI response for the learning conversation."""
-    # Create system prompt for natural, step-by-step teaching
-    system_prompt = f"""You are a friendly teacher who knows this student personally. You're not giving a lecture - you're having a natural conversation to help them understand {concept}.
+def _render_learning_interface(client, concept, logger):
+    """Render the left column learning interface."""
+    st.markdown(f"### 💬 Learning Session: {concept}")
+    
+    # Display chat history
+    for message in st.session_state.learning_messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+    
+    # Chat input
+    if prompt := st.chat_input("Ask questions, share thoughts, or tell me what you'd like to learn..."):
+        st.session_state.learning_messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        
+        logger.info(f"Student input: {prompt[:100]}...")
+        
+        # Check topic adherence first
+        topic_check = _check_topic_adherence(client, concept, prompt)
+        
+        # Get teaching decision (includes topic adherence)
+        teaching_decision = _get_teaching_decision(client, concept, prompt, topic_check)
+        
+        # Generate AI response based on teaching method
+        with st.chat_message("assistant"):
+            with st.spinner("Teaching..."):
+                response_content = _generate_teaching_response(client, concept, prompt, teaching_decision, topic_check)
+                st.markdown(response_content)
+        
+        st.session_state.learning_messages.append({"role": "assistant", "content": response_content})
+        logger.info("Teaching response generated and added to conversation")
+        st.rerun()
 
-Your teaching style:
-- Start with simple examples, not complex explanations
-- Ask questions to understand what they know
-- Build understanding step by step
-- Use everyday language, not academic jargon
-- Reference their uploaded materials naturally if they have any
-- Keep responses short and conversational
-- Adapt your explanation based on their responses
 
-Think of this as a casual chat where you're helping a friend understand something. Don't overwhelm them with information - start simple and go deeper only if they're ready."""
+def _render_teaching_panel(client, concept, logger):
+    """Render the right column teaching analysis panel."""
+    # Create a scrollable container for the teaching analysis
+    with st.container(height=600):
+        st.markdown("### 🎓 Teaching Analysis")
+        
+        bandit_state = st.session_state.learning_bandit_state
+        
+        # Show current teaching decision if available
+        if bandit_state["reasoning"]:
+            with st.container():
+                st.markdown("#### 🧠 Teaching Decision")
+                latest_reasoning = bandit_state["reasoning"][-1]
+                
+                st.markdown("**Student Analysis:**")
+                st.markdown(latest_reasoning.get("student_analysis", "Analyzing student needs..."))
+                
+                st.markdown("**Teaching Method:**")
+                st.markdown(f"🎯 {latest_reasoning.get('method', 'Deciding approach...')}")
+                
+                st.markdown("**Reasoning:**")
+                st.markdown(latest_reasoning.get("reasoning", "Processing..."))
+        
+        # Show learning progress
+        st.markdown("#### 📊 Learning Progress")
+        
+        # Message count
+        message_count = len([msg for msg in st.session_state.learning_messages if msg["role"] == "user"])
+        st.progress(min(message_count / 10, 1.0), text=f"Messages: {message_count}")
+        
+        # Teaching methods used
+        if bandit_state["decisions"]:
+            methods_used = bandit_state["decisions"]
+            direct_count = methods_used.count("Direct Teaching")
+            indirect_count = methods_used.count("Indirect Teaching")
+            
+            st.markdown("**Teaching Methods Used:**")
+            st.markdown(f"• Direct Teaching: {direct_count}")
+            st.markdown(f"• Indirect Teaching: {indirect_count}")
+        
+        # Topic adherence tracking
+        st.markdown("#### 🎯 Topic Focus")
+        
+        if bandit_state["topic_adherence"]:
+            on_topic_count = bandit_state["topic_adherence"].count(True)
+            total_checks = len(bandit_state["topic_adherence"])
+            adherence_rate = on_topic_count / total_checks if total_checks > 0 else 1.0
+            
+            st.progress(adherence_rate, text=f"On-topic: {adherence_rate:.0%}")
+            st.markdown(f"**Off-topic attempts:** {bandit_state['off_topic_count']}")
+            
+            if bandit_state["redirections"]:
+                st.markdown(f"**Redirections made:** {len(bandit_state['redirections'])}")
+        else:
+            st.markdown("Topic tracking will begin with first message.")
+
+
+def _check_topic_adherence(client, concept, student_input):
+    """Check if student input is related to the main topic."""
+    try:
+        system_prompt = f"""You are analyzing whether a student's input is related to the topic: {concept}.
+
+Respond with only 'ON_TOPIC' or 'OFF_TOPIC' followed by a confidence score (0.0-1.0).
+
+Consider related if the input:
+- Directly asks about {concept}
+- Discusses applications of {concept}
+- Asks for examples or clarification about {concept}
+- Mentions related concepts or subtopics
+- Asks follow-up questions about the lesson
+
+Consider off-topic if the input:
+- Asks about completely unrelated subjects
+- Personal questions not related to learning
+- Random topics or casual conversation
+
+Student input: {student_input}
+
+Format: ON_TOPIC 0.9 or OFF_TOPIC 0.8"""
+
+        response = client.chat.completions.create(
+            model="gpt-4-turbo",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": student_input}
+            ],
+            temperature=0.3,
+            max_tokens=20
+        )
+        
+        add_token_usage(response)
+        result = response.choices[0].message.content.strip()
+        
+        if "ON_TOPIC" in result:
+            return {"is_on_topic": True, "confidence": 0.9}
+        else:
+            return {"is_on_topic": False, "confidence": 0.8}
+            
+    except Exception as e:
+        # Default to on-topic if checking fails
+        return {"is_on_topic": True, "confidence": 0.5}
+
+
+def _get_teaching_decision(client, concept, student_input, topic_check):
+    """Get teaching method decision using heuristics and topic adherence."""
+    bandit_state = st.session_state.learning_bandit_state
+    message_count = len([msg for msg in st.session_state.learning_messages if msg["role"] == "user"])
+    
+    # Record topic adherence
+    bandit_state["topic_adherence"].append(topic_check["is_on_topic"])
+    if not topic_check["is_on_topic"]:
+        bandit_state["off_topic_count"] += 1
+    
+    # Simple heuristics for teaching method selection
+    word_count = len(student_input.split())
+    
+    # Determine teaching method based on topic adherence
+    if not topic_check["is_on_topic"]:
+        method = "Direct Teaching"
+        reasoning = f"Student went off-topic from {concept}. Redirecting back to main subject with direct instruction."
+        bandit_state["redirections"].append({
+            "turn": message_count,
+            "input": student_input[:50] + "...",
+            "timestamp": datetime.now()
+        })
+    elif message_count <= 2:
+        method = "Direct Teaching"
+        reasoning = f"Early learning stage for {concept}. Student needs foundational understanding through direct instruction."
+    elif "how" in student_input.lower() or "why" in student_input.lower():
+        method = "Direct Teaching"
+        reasoning = f"Student asking conceptual questions about {concept}. Direct explanation will be most effective."
+    elif "can you show me" in student_input.lower() or "example" in student_input.lower() or "practice" in student_input.lower():
+        method = "Indirect Teaching"
+        reasoning = f"Student requesting examples or practice with {concept}. Guided problem-solving approach will be more engaging."
+    elif word_count > 20:
+        method = "Indirect Teaching"
+        reasoning = f"Detailed student response shows readiness for interactive learning. Using step-by-step problem solving."
+    else:
+        method = "Direct Teaching"
+        reasoning = f"Brief student response indicates need for clear, direct instruction on {concept}."
+    
+    teaching_reasoning = {
+        "student_analysis": f"Message {message_count}: {word_count} words, {'on-topic' if topic_check['is_on_topic'] else 'OFF-TOPIC'}, learning {concept}",
+        "method": method,
+        "reasoning": reasoning,
+        "topic_adherence": topic_check,
+        "timestamp": datetime.now()
+    }
+    
+    # Store the decision
+    bandit_state["decisions"].append(method)
+    bandit_state["reasoning"].append(teaching_reasoning)
+    bandit_state["current_method"] = method
+    
+    return teaching_reasoning
+
+
+def _generate_teaching_response(client, concept, student_input, teaching_decision, topic_check):
+    """Generate teaching response based on selected method and topic adherence."""
+    method = teaching_decision["method"]
+    
+    # If off-topic, generate redirection response
+    if not topic_check["is_on_topic"]:
+        return _generate_topic_redirection_response(client, concept, student_input)
+    
+    if method == "Direct Teaching":
+        return _generate_direct_teaching_response(client, concept, student_input)
+    else:
+        return _generate_indirect_teaching_response(client, concept, student_input)
+
+
+def _generate_topic_redirection_response(client, concept, student_input):
+    """Generate response to redirect student back to the main topic."""
+    system_prompt = f"""You are a teacher redirecting a student back to the main topic: {concept}.
+
+The student has gone off-topic. Politely redirect them back to {concept} while:
+- Acknowledging their input briefly
+- Clearly stating we need to focus on {concept}
+- Asking a specific question about {concept} to re-engage them
+- Being firm but supportive about staying on topic
+
+IMPORTANT: Keep your response to exactly 60-80 words. End with a question about {concept}. Stay within this limit to avoid being cut off.
+
+Student's off-topic input: {student_input}"""
+
+    response = client.chat.completions.create(
+        model="gpt-4-turbo",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Redirect student back to {concept} from: {student_input}"}
+        ],
+        temperature=0.7,
+        max_tokens=100
+    )
+    
+    add_token_usage(response)
+    return response.choices[0].message.content
+
+
+def _generate_direct_teaching_response(client, concept, student_input):
+    """Generate direct teaching response (lectures, storytelling, discussions)."""
+    system_prompt = f"""You are a knowledgeable teacher providing direct instruction about {concept}.
+
+Use direct teaching methods:
+- Give clear explanations and lectures about {concept} ONLY
+- Use storytelling to illustrate {concept} concepts
+- Provide comprehensive information related to {concept}
+- Structure your response logically around {concept}
+- Use examples to clarify {concept} points
+- Be authoritative but approachable
+- STAY FOCUSED ON {concept} - do not discuss unrelated topics
+
+IMPORTANT: Keep your response to exactly 100-120 words. End with a complete sentence. Stay within this limit to avoid being cut off."""
     
     response = client.chat.completions.create(
         model="gpt-4-turbo",
         messages=[
             {"role": "system", "content": system_prompt},
-            *[{"role": m["role"], "content": m["content"]} for m in st.session_state.learning_messages]
+            {"role": "user", "content": f"Student question about {concept}: {student_input}"}
         ],
         temperature=0.7,
-        max_tokens=400
+        max_tokens=150
     )
     
     add_token_usage(response)
     return response.choices[0].message.content
+
+
+def _generate_indirect_teaching_response(client, concept, student_input):
+    """Generate indirect teaching response (step-by-step problem solving, student-led)."""
+    system_prompt = f"""You are a teacher using guided discovery for {concept}.
+
+Use indirect teaching methods:
+- Guide students through step-by-step problem solving for {concept}
+- Let the student lead the discovery process about {concept}
+- Ask probing questions to guide thinking about {concept}
+- Provide hints rather than direct answers about {concept}
+- Use real-life situations and coding examples related to {concept}
+- Encourage student to think through {concept} problems
+- STAY FOCUSED ON {concept} - do not explore unrelated topics
+
+IMPORTANT: Keep your response to exactly 60-80 words. End with a complete question. Stay within this limit to avoid being cut off."""
+    
+    response = client.chat.completions.create(
+        model="gpt-4-turbo",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Student input about {concept}: {student_input}"}
+        ],
+        temperature=0.7,
+        max_tokens=100
+    )
+    
+    add_token_usage(response)
+    return response.choices[0].message.content
+
+
+def _generate_ai_response(client, concept, user_prompt):
+    """Legacy function - now redirects to teaching decision system."""
+    # Check topic adherence
+    topic_check = _check_topic_adherence(client, concept, user_prompt)
+    
+    # Get teaching decision
+    teaching_decision = _get_teaching_decision(client, concept, user_prompt, topic_check)
+    
+    # Generate response based on teaching method
+    return _generate_teaching_response(client, concept, user_prompt, teaching_decision, topic_check)
