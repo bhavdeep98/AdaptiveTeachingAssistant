@@ -8,6 +8,15 @@ from openai import OpenAI
 import sqlite3
 from datetime import datetime
 
+# Import TTS utilities early to avoid import errors
+try:
+    from pages.phases.utils.text_to_speech import render_tts_settings
+except ImportError:
+    # Fallback if TTS module not available
+    def render_tts_settings():
+        st.sidebar.markdown("### 🔊 Text-to-Speech")
+        st.sidebar.info("TTS module not available")
+
 # Import UserDatabase from shared module
 try:
     from shared_database import UserDatabase
@@ -408,6 +417,10 @@ with st.sidebar:
     
     # Store client in session state for phase modules
     st.session_state.openai_client = client
+    
+    # TTS Settings
+    st.divider()
+    render_tts_settings()
 
 
 # --- Initialize Session State ---

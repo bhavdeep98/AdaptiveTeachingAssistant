@@ -8,6 +8,11 @@ from sentence_transformers import SentenceTransformer
 from pages.utils.logging_config import get_phase_logger
 from pages.phases.utils.ai_functions import add_token_usage
 from pages.phases.utils.session_utils import initialize_assessment_session
+from pages.phases.utils.text_to_speech import add_simple_tts_button, render_tts_settings, auto_generate_tts_if_enabled
+
+# Import new components
+from pages.phases.utils.topic_adherence_system import TopicAdherenceSystem
+from pages.phases.utils.decision_engine import DecisionEngine, Arm
 
 def initialize_debate_session():
     """Initialize enhanced session state variables for the debate-based assessment."""
@@ -41,25 +46,53 @@ def initialize_debate_session():
             "moderator_reasoning": [],
         }
     
-    # Bandit learning state
-    if 'bandit_state' not in st.session_state:
-        # Initialize basic bandit state without sentence transformer for now
-        n_arms = 3  # 3 teaching interventions
-        n_features = 384 + 6  # Default sentence transformer dimension + 6 custom features
+    # Initialize new component systems for assessment
+    concept = st.session_state.get('current_concept', 'Assessment Topic')
+    
+    if 'assessment_topic_system' not in st.session_state:
+        st.session_state.assessment_topic_system = TopicAdherenceSystem(
+            main_topic=concept,
+            lookback_window=4,  # Shorter window for assessment
+            drift_threshold=0.5,  # More strict for assessment
+            steering_threshold=0.3,
+            auto_steer=True
+        )
+    
+    if 'assessment_decision_engine' not in st.session_state:
+        # Create decision engine for assessment
+        engine = DecisionEngine("assessment_engine", "LinUCB", {"n_features": 10})
         
+        # Register assessment arms
+        assessment_arms = [
+            Arm("continue_assessment", "Continue Assessment", 
+                "Continue with current line of questioning"),
+            Arm("provide_scaffolding", "Provide Scaffolding", 
+                "Offer hints or support to help student"),
+            Arm("challenge_deeper", "Challenge Deeper", 
+                "Ask more challenging follow-up questions")
+        ]
+        engine.register_arms(assessment_arms)
+        
+        # Register context generator and reward function
+        engine.register_context_generator("assessment_context", _generate_assessment_context)
+        engine.register_reward_function("assessment_reward", _calculate_assessment_reward)
+        
+        st.session_state.assessment_decision_engine = engine
+    
+    # Legacy bandit state for backward compatibility
+    if 'bandit_state' not in st.session_state:
+        n_arms = 3
+        n_features = 10
         st.session_state.bandit_state = {
             "actions": ["Continue Assessment", "Provide Scaffolding", "Challenge Deeper"],
             "n_arms": n_arms,
             "n_features": n_features,
-            "alpha": 1.0,  # Exploration parameter
+            "alpha": 1.0,
             "A_matrices": [np.identity(n_features) for _ in range(n_arms)],
             "b_vectors": [np.zeros(n_features) for _ in range(n_arms)],
             "action_history": [],
             "context_history": [],
-            "rewards": [],
-            "topic_adherence": [],
-            "off_topic_count": 0,
-            "redirections": []
+            "rewards": []
         }
         
     # Initialize sentence transformer separately with error handling
@@ -232,6 +265,11 @@ def _render_assessment_interface(client, concept, logger):
         with st.chat_message(role, avatar=role_icon):
             st.markdown(f"**{role_name} ({turn_display}):**")
             st.markdown(message["content"])
+            
+            # Add TTS button for assistant messages
+            if role == "assistant":
+                unique_key = f"assessment_msg_{turn}_{hash(message['content'][:50])}"
+                add_simple_tts_button(message["content"], client, unique_key)
     
     # Chat input for student
     if debate_state["current_turn"] < debate_state["max_turns"]:
@@ -280,22 +318,18 @@ def _render_moderator_panel(client, concept, logger):
             for concept_covered in debate_state["key_concepts_covered"]:
                 st.markdown(f"• {concept_covered}")
         
-        # Topic adherence tracking
-        st.markdown("#### 🎯 Topic Focus")
-        bandit_state = st.session_state.bandit_state
+        # Use new component systems for analytics
+        decision_engine = st.session_state.get('assessment_decision_engine')
+        topic_system = st.session_state.get('assessment_topic_system')
         
-        if bandit_state["topic_adherence"]:
-            on_topic_count = bandit_state["topic_adherence"].count(True)
-            total_checks = len(bandit_state["topic_adherence"])
-            adherence_rate = on_topic_count / total_checks if total_checks > 0 else 1.0
-            
-            st.progress(adherence_rate, text=f"On-topic: {adherence_rate:.0%}")
-            st.markdown(f"**Off-topic attempts:** {bandit_state['off_topic_count']}")
-            
-            if bandit_state["redirections"]:
-                st.markdown(f"**Redirections made:** {len(bandit_state['redirections'])}")
-        else:
-            st.markdown("Topic tracking will begin with first response.")
+        # Show decision engine analytics
+        if decision_engine:
+            st.markdown("#### 🎯 Assessment Decision Engine")
+            decision_engine.render_analytics_dashboard()
+        
+        # Show topic adherence using new system
+        if topic_system:
+            topic_system.render_adherence_dashboard()
 
 
 def _handle_student_input(client, concept, prompt, logger):
@@ -332,11 +366,45 @@ def _handle_student_input(client, concept, prompt, logger):
     
     logger.info(f"Student input (turn {current_turn}): {prompt[:100]}...")
     
-    # Check topic adherence first
-    topic_check = _check_assessment_topic_adherence(client, concept, prompt)
+    # Use new component systems
+    topic_system = st.session_state.assessment_topic_system
+    decision_engine = st.session_state.assessment_decision_engine
     
-    # Get moderator decision (includes topic adherence)
-    moderator_decision = _get_moderator_decision(client, concept, prompt, topic_check)
+    # Analyze topic adherence
+    topic_analysis = topic_system.analyze_message_relevance(prompt, client, context_type="assessment")
+    
+    # Check if we need auto-steering
+    drift_analysis = topic_system.detect_topic_drift()
+    should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
+    
+    if should_steer:
+        # Auto-steer back to topic
+        response_content = topic_system.generate_steering_response(client, prompt)
+        
+        # Add to conversation
+        debate_state["conversation"].append({
+            "role": "assistant",
+            "content": response_content,
+            "timestamp": datetime.now(),
+            "turn": current_turn,
+            "action": "topic_redirect"
+        })
+    else:
+        # Make assessment decision
+        decision = decision_engine.make_decision(
+            context_data={"student_input": prompt, "concept": concept, "turn": current_turn, "topic_analysis": topic_analysis},
+            context_generator="assessment_context"
+        )
+        
+        # Convert new decision to legacy format for compatibility
+        moderator_decision = {
+            "action": decision.chosen_arm.name,
+            "reasoning": f"AI Decision: {decision.chosen_arm.description}",
+            "confidence": decision.confidence
+        }
+        
+        # Store decision for reward feedback later
+        st.session_state._last_assessment_decision = decision
     
     # Agent responds at the same turn as the student (no turn increment for agent)
     if current_turn <= debate_state["max_turns"]:
@@ -412,47 +480,106 @@ Let me start with a challenging scenario: Can you think of a situation where {co
 Share your thoughts and reasoning with me! 🤔"""
 
 
+def _generate_assessment_context(context_data):
+    """Generate context vector for assessment decisions."""
+    student_input = context_data.get("student_input", "")
+    concept = context_data.get("concept", "")
+    turn = context_data.get("turn", 1)
+    topic_analysis = context_data.get("topic_analysis")
+    
+    # Get conversation history
+    debate_state = st.session_state.get('debate_state', {})
+    conversation = debate_state.get('conversation', [])
+    
+    # Create feature vector
+    features = [
+        len(student_input.split()),  # Word count
+        1.0 if any(q in student_input.lower() for q in ["how", "why", "what", "when", "where"]) else 0.0,  # Question words
+        1.0 if any(uncertain in student_input.lower() for uncertain in ["maybe", "possibly", "not sure", "i think"]) else 0.0,  # Uncertainty
+        topic_analysis.relevance_score if topic_analysis else 0.7,  # Topic relevance
+        min(turn / 10.0, 1.0),  # Turn progress
+        1.0 if len(student_input) > 100 else 0.0,  # Detailed response
+        1.0 if len(conversation) > 5 else 0.0,  # Extended conversation
+        1.0 if any(complex_word in student_input.lower() for complex_word in ["because", "therefore", "however", "although"]) else 0.0,  # Complex reasoning
+        len([msg for msg in conversation if msg.get("role") == "student"]) / 10.0,  # Student engagement
+        np.random.normal(0, 0.05)  # Small random component
+    ]
+    
+    return np.array(features)
+
+
+def _calculate_assessment_reward(decision, outcome_data):
+    """Calculate reward based on assessment effectiveness."""
+    response_length = outcome_data.get("response_length", 0)
+    
+    # Simple reward based on response quality (proxy for assessment effectiveness)
+    if response_length > 50:
+        return 1.0  # Detailed, thoughtful response
+    elif response_length > 15:
+        return 0.7  # Adequate response
+    else:
+        return 0.4  # Brief response
+
+
 def _check_assessment_topic_adherence(client, concept, student_input):
     """Check if student assessment response is related to the main topic."""
+    # Quick check for generic assessment responses - always consider these on-topic
+    generic_patterns = [
+        "i don't know", "not sure", "can you explain", "what do you mean",
+        "i'm confused", "help me understand", "tell me more", "yes", "no",
+        "maybe", "possibly", "i think", "probably", "not really",
+        "okay", "ok", "thanks", "thank you", "that's hard", "difficult"
+    ]
+    
+    input_lower = student_input.lower().strip()
+    if len(input_lower) < 8 or any(pattern in input_lower for pattern in generic_patterns):
+        return {"is_on_topic": True, "confidence": 0.9}
+    
     try:
-        system_prompt = f"""You are analyzing whether a student's assessment response is related to the topic: {concept}.
+        system_prompt = f"""Analyze if this student's assessment response relates to: {concept}
 
-Respond with only 'ON_TOPIC' or 'OFF_TOPIC' followed by a confidence score (0.0-1.0).
+Respond ONLY with: "YES" or "NO"
 
-Consider related if the response:
-- Directly discusses {concept}
-- Provides examples or applications of {concept}
-- Shows reasoning about {concept}
-- Addresses the assessment question about {concept}
-- Makes connections to {concept} concepts
+Consider ON-TOPIC (respond YES):
+- Any attempt to discuss {concept}
+- Examples or applications of {concept}
+- Questions about {concept}
+- Expressing uncertainty about {concept}
+- Partial knowledge about {concept}
+- Generic assessment responses (confusion, acknowledgment)
+- Short answers showing thought about {concept}
 
-Consider off-topic if the response:
-- Discusses completely unrelated subjects
-- Avoids the {concept} question entirely
-- Goes on personal tangents unrelated to {concept}
-- Provides irrelevant examples not connected to {concept}
+Consider OFF-TOPIC (respond NO):
+- Completely unrelated subjects (sports, entertainment, food, etc.)
+- Personal stories unrelated to {concept}
+- Asking about entirely different academic topics
+- Obvious attempts to change subject away from {concept}
 
-Student response: {student_input}
+Student assessment response: "{student_input}"
 
-Format: ON_TOPIC 0.9 or OFF_TOPIC 0.8"""
+Answer:"""
 
         response = client.chat.completions.create(
             model="gpt-4-turbo",
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": student_input}
+                {"role": "user", "content": "YES or NO?"}
             ],
-            temperature=0.3,
-            max_tokens=20
+            temperature=0.1,
+            max_tokens=5
         )
         
         add_token_usage(response)
-        result = response.choices[0].message.content.strip()
+        result = response.choices[0].message.content.strip().upper()
         
-        if "ON_TOPIC" in result:
+        # More robust parsing
+        if "YES" in result or "ON" in result:
             return {"is_on_topic": True, "confidence": 0.9}
-        else:
+        elif "NO" in result or "OFF" in result:
             return {"is_on_topic": False, "confidence": 0.8}
+        else:
+            # Default to on-topic for unclear responses
+            return {"is_on_topic": True, "confidence": 0.5}
             
     except Exception as e:
         # Default to on-topic if checking fails

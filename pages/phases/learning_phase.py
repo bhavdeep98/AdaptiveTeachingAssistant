@@ -1,11 +1,17 @@
 import streamlit as st
 from datetime import datetime
 from openai import OpenAI
+import numpy as np
 
 # Import utilities
 from pages.utils.logging_config import get_phase_logger
 from pages.phases.utils.ai_functions import process_learning_materials, add_token_usage, save_conversation_to_file
 from pages.phases.utils.session_utils import initialize_session_variables
+from pages.phases.utils.text_to_speech import add_simple_tts_button, render_tts_settings, auto_generate_tts_if_enabled
+
+# Import components
+from pages.phases.utils.topic_adherence_system import TopicAdherenceSystem
+from pages.phases.utils.decision_engine import DecisionEngine, Arm
 
 # Import database
 try:
@@ -39,17 +45,36 @@ def execute_learning_phase():
         # Initialize session variables for learning phase
         initialize_session_variables()
         
-        # Initialize learning bandit state
-        if 'learning_bandit_state' not in st.session_state:
-            st.session_state.learning_bandit_state = {
-                "actions": ["Direct Teaching", "Indirect Teaching"],
-                "decisions": [],
-                "reasoning": [],
-                "current_method": None,
-                "topic_adherence": [],
-                "off_topic_count": 0,
-                "redirections": []
-            }
+        # Initialize new component systems
+        if 'topic_adherence_system' not in st.session_state:
+            st.session_state.topic_adherence_system = TopicAdherenceSystem(
+                main_topic=concept,
+                lookback_window=5,  # Look back 5 messages for context
+                drift_threshold=0.6,
+                steering_threshold=0.4,
+                auto_steer=True
+            )
+        
+        if 'learning_decision_engine' not in st.session_state:
+            # Create decision engine with context features
+            engine = DecisionEngine("learning_engine", "LinUCB", {"n_features": 8})
+            
+            # Register learning arms
+            learning_arms = [
+                Arm("direct_teaching", "Direct Teaching", 
+                    "Provide direct instruction through lectures and explanations"),
+                Arm("indirect_teaching", "Indirect Teaching", 
+                    "Guide student through discovery and problem-solving")
+            ]
+            engine.register_arms(learning_arms)
+            
+            # Register context generator
+            engine.register_context_generator("learning_context", _generate_learning_context)
+            
+            # Register reward function
+            engine.register_reward_function("engagement_reward", _calculate_engagement_reward)
+            
+            st.session_state.learning_decision_engine = engine
         
         # Process uploaded materials and web links for context
         materials_context = ""
@@ -320,9 +345,14 @@ def _render_learning_interface(client, concept, logger):
     st.markdown(f"### 💬 Learning Session: {concept}")
     
     # Display chat history
-    for message in st.session_state.learning_messages:
+    for i, message in enumerate(st.session_state.learning_messages):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
+            
+            # Add TTS button for assistant messages
+            if message["role"] == "assistant":
+                unique_key = f"learning_history_{i}_{hash(message['content'][:50])}"
+                add_simple_tts_button(message["content"], client, unique_key)
     
     # Chat input
     if prompt := st.chat_input("Ask questions, share thoughts, or tell me what you'd like to learn..."):
@@ -332,17 +362,42 @@ def _render_learning_interface(client, concept, logger):
         
         logger.info(f"Student input: {prompt[:100]}...")
         
-        # Check topic adherence first
-        topic_check = _check_topic_adherence(client, concept, prompt)
+        # Use new component systems
+        topic_system = st.session_state.topic_adherence_system
+        decision_engine = st.session_state.learning_decision_engine
         
-        # Get teaching decision (includes topic adherence)
-        teaching_decision = _get_teaching_decision(client, concept, prompt, topic_check)
+        # Analyze topic adherence
+        topic_analysis = topic_system.analyze_message_relevance(prompt, client)
         
-        # Generate AI response based on teaching method
+        # Check if we need auto-steering
+        drift_analysis = topic_system.detect_topic_drift()
+        should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
+        
+        # Generate AI response
         with st.chat_message("assistant"):
             with st.spinner("Teaching..."):
-                response_content = _generate_teaching_response(client, concept, prompt, teaching_decision, topic_check)
+                if should_steer:
+                    # Auto-steer back to topic
+                    response_content = topic_system.generate_steering_response(client, prompt)
+                else:
+                    # Make teaching decision and generate response
+                    decision = decision_engine.make_decision(
+                        context_data={"student_input": prompt, "concept": concept, "topic_analysis": topic_analysis},
+                        context_generator="learning_context"
+                    )
+                    
+                    response_content = _generate_teaching_response_new(client, concept, prompt, decision)
+                    
+                    # Simulate reward (in real use, this would be based on student engagement)
+                    reward = decision_engine.calculate_reward(decision, {"response_length": len(prompt)}, "engagement_reward")
+                    decision_engine.provide_reward(decision, reward)
+                
                 st.markdown(response_content)
+                
+                # Add TTS button for the response
+                message_count = len(st.session_state.learning_messages)
+                unique_key = f"learning_msg_{message_count}_{hash(response_content[:50])}"
+                add_simple_tts_button(response_content, client, unique_key)
         
         st.session_state.learning_messages.append({"role": "assistant", "content": response_content})
         logger.info("Teaching response generated and added to conversation")
@@ -350,202 +405,87 @@ def _render_learning_interface(client, concept, logger):
 
 
 def _render_teaching_panel(client, concept, logger):
-    """Render the right column teaching analysis panel."""
+    """Render the right column teaching analysis panel using new components."""
     # Create a scrollable container for the teaching analysis
     with st.container(height=600):
         st.markdown("### 🎓 Teaching Analysis")
         
-        bandit_state = st.session_state.learning_bandit_state
+        # Get systems from session state
+        decision_engine = st.session_state.get('learning_decision_engine')
+        topic_system = st.session_state.get('topic_adherence_system')
         
-        # Show current teaching decision if available
-        if bandit_state["reasoning"]:
+        # Show latest decision if available
+        if decision_engine and decision_engine.decisions:
+            latest_decision = decision_engine.decisions[-1]
+            
             with st.container():
-                st.markdown("#### 🧠 Teaching Decision")
-                latest_reasoning = bandit_state["reasoning"][-1]
+                st.markdown("#### 🧠 Latest Teaching Decision")
                 
-                st.markdown("**Student Analysis:**")
-                st.markdown(latest_reasoning.get("student_analysis", "Analyzing student needs..."))
+                st.markdown("**Method Chosen:**")
+                st.markdown(f"🎯 {latest_decision.chosen_arm.name}")
                 
-                st.markdown("**Teaching Method:**")
-                st.markdown(f"🎯 {latest_reasoning.get('method', 'Deciding approach...')}")
+                st.markdown("**Confidence:**")
+                st.progress(latest_decision.confidence, text=f"{latest_decision.confidence:.1%}")
                 
-                st.markdown("**Reasoning:**")
-                st.markdown(latest_reasoning.get("reasoning", "Processing..."))
+                st.markdown("**Exploration Factor:**")
+                exploration_text = "Exploring" if latest_decision.exploration_factor > 0.5 else "Exploiting"
+                st.markdown(f"📊 {exploration_text} ({latest_decision.exploration_factor:.2f})")
         
-        # Show learning progress
-        st.markdown("#### 📊 Learning Progress")
+        # Show decision engine analytics
+        if decision_engine:
+            st.markdown("#### 🎯 Decision Engine")
+            decision_engine.render_analytics_dashboard()
         
-        # Message count
-        message_count = len([msg for msg in st.session_state.learning_messages if msg["role"] == "user"])
-        st.progress(min(message_count / 10, 1.0), text=f"Messages: {message_count}")
-        
-        # Teaching methods used
-        if bandit_state["decisions"]:
-            methods_used = bandit_state["decisions"]
-            direct_count = methods_used.count("Direct Teaching")
-            indirect_count = methods_used.count("Indirect Teaching")
-            
-            st.markdown("**Teaching Methods Used:**")
-            st.markdown(f"• Direct Teaching: {direct_count}")
-            st.markdown(f"• Indirect Teaching: {indirect_count}")
-        
-        # Topic adherence tracking
-        st.markdown("#### 🎯 Topic Focus")
-        
-        if bandit_state["topic_adherence"]:
-            on_topic_count = bandit_state["topic_adherence"].count(True)
-            total_checks = len(bandit_state["topic_adherence"])
-            adherence_rate = on_topic_count / total_checks if total_checks > 0 else 1.0
-            
-            st.progress(adherence_rate, text=f"On-topic: {adherence_rate:.0%}")
-            st.markdown(f"**Off-topic attempts:** {bandit_state['off_topic_count']}")
-            
-            if bandit_state["redirections"]:
-                st.markdown(f"**Redirections made:** {len(bandit_state['redirections'])}")
-        else:
-            st.markdown("Topic tracking will begin with first message.")
+        # Show topic adherence using new system
+        if topic_system:
+            topic_system.render_adherence_dashboard()
 
 
-def _check_topic_adherence(client, concept, student_input):
-    """Check if student input is related to the main topic."""
-    try:
-        system_prompt = f"""You are analyzing whether a student's input is related to the topic: {concept}.
-
-Respond with only 'ON_TOPIC' or 'OFF_TOPIC' followed by a confidence score (0.0-1.0).
-
-Consider related if the input:
-- Directly asks about {concept}
-- Discusses applications of {concept}
-- Asks for examples or clarification about {concept}
-- Mentions related concepts or subtopics
-- Asks follow-up questions about the lesson
-
-Consider off-topic if the input:
-- Asks about completely unrelated subjects
-- Personal questions not related to learning
-- Random topics or casual conversation
-
-Student input: {student_input}
-
-Format: ON_TOPIC 0.9 or OFF_TOPIC 0.8"""
-
-        response = client.chat.completions.create(
-            model="gpt-4-turbo",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": student_input}
-            ],
-            temperature=0.3,
-            max_tokens=20
-        )
-        
-        add_token_usage(response)
-        result = response.choices[0].message.content.strip()
-        
-        if "ON_TOPIC" in result:
-            return {"is_on_topic": True, "confidence": 0.9}
-        else:
-            return {"is_on_topic": False, "confidence": 0.8}
-            
-    except Exception as e:
-        # Default to on-topic if checking fails
-        return {"is_on_topic": True, "confidence": 0.5}
-
-
-def _get_teaching_decision(client, concept, student_input, topic_check):
-    """Get teaching method decision using heuristics and topic adherence."""
-    bandit_state = st.session_state.learning_bandit_state
-    message_count = len([msg for msg in st.session_state.learning_messages if msg["role"] == "user"])
+def _generate_learning_context(context_data):
+    """Generate context vector for learning decisions."""
+    student_input = context_data.get("student_input", "")
+    concept = context_data.get("concept", "")
+    topic_analysis = context_data.get("topic_analysis")
     
-    # Record topic adherence
-    bandit_state["topic_adherence"].append(topic_check["is_on_topic"])
-    if not topic_check["is_on_topic"]:
-        bandit_state["off_topic_count"] += 1
+    # Create feature vector
+    features = [
+        len(student_input.split()),  # Word count
+        1.0 if any(q in student_input.lower() for q in ["how", "why", "what"]) else 0.0,  # Question words
+        1.0 if any(req in student_input.lower() for req in ["example", "show me", "practice"]) else 0.0,  # Request examples
+        topic_analysis.relevance_score if topic_analysis else 0.7,  # Topic relevance
+        len(st.session_state.get('learning_messages', [])) / 10.0,  # Conversation progress
+        1.0 if len(student_input) > 50 else 0.0,  # Long response
+        1.0 if "confused" in student_input.lower() or "don't understand" in student_input.lower() else 0.0,  # Confusion
+        np.random.normal(0, 0.1)  # Small random component
+    ]
     
-    # Simple heuristics for teaching method selection
-    word_count = len(student_input.split())
+    return np.array(features)
+
+
+def _calculate_engagement_reward(decision, outcome_data):
+    """Calculate reward based on student engagement indicators."""
+    response_length = outcome_data.get("response_length", 0)
     
-    # Determine teaching method based on topic adherence
-    if not topic_check["is_on_topic"]:
-        method = "Direct Teaching"
-        reasoning = f"Student went off-topic from {concept}. Redirecting back to main subject with direct instruction."
-        bandit_state["redirections"].append({
-            "turn": message_count,
-            "input": student_input[:50] + "...",
-            "timestamp": datetime.now()
-        })
-    elif message_count <= 2:
-        method = "Direct Teaching"
-        reasoning = f"Early learning stage for {concept}. Student needs foundational understanding through direct instruction."
-    elif "how" in student_input.lower() or "why" in student_input.lower():
-        method = "Direct Teaching"
-        reasoning = f"Student asking conceptual questions about {concept}. Direct explanation will be most effective."
-    elif "can you show me" in student_input.lower() or "example" in student_input.lower() or "practice" in student_input.lower():
-        method = "Indirect Teaching"
-        reasoning = f"Student requesting examples or practice with {concept}. Guided problem-solving approach will be more engaging."
-    elif word_count > 20:
-        method = "Indirect Teaching"
-        reasoning = f"Detailed student response shows readiness for interactive learning. Using step-by-step problem solving."
+    # Simple reward based on response length (proxy for engagement)
+    if response_length > 20:
+        return 1.0  # High engagement
+    elif response_length > 5:
+        return 0.7  # Medium engagement  
     else:
-        method = "Direct Teaching"
-        reasoning = f"Brief student response indicates need for clear, direct instruction on {concept}."
-    
-    teaching_reasoning = {
-        "student_analysis": f"Message {message_count}: {word_count} words, {'on-topic' if topic_check['is_on_topic'] else 'OFF-TOPIC'}, learning {concept}",
-        "method": method,
-        "reasoning": reasoning,
-        "topic_adherence": topic_check,
-        "timestamp": datetime.now()
-    }
-    
-    # Store the decision
-    bandit_state["decisions"].append(method)
-    bandit_state["reasoning"].append(teaching_reasoning)
-    bandit_state["current_method"] = method
-    
-    return teaching_reasoning
+        return 0.3  # Low engagement
 
 
-def _generate_teaching_response(client, concept, student_input, teaching_decision, topic_check):
-    """Generate teaching response based on selected method and topic adherence."""
-    method = teaching_decision["method"]
+def _generate_teaching_response_new(client, concept, student_input, decision):
+    """Generate teaching response using new decision system."""
+    method = decision.chosen_arm.id
     
-    # If off-topic, generate redirection response
-    if not topic_check["is_on_topic"]:
-        return _generate_topic_redirection_response(client, concept, student_input)
-    
-    if method == "Direct Teaching":
+    if method == "direct_teaching":
         return _generate_direct_teaching_response(client, concept, student_input)
     else:
         return _generate_indirect_teaching_response(client, concept, student_input)
 
 
-def _generate_topic_redirection_response(client, concept, student_input):
-    """Generate response to redirect student back to the main topic."""
-    system_prompt = f"""You are a teacher redirecting a student back to the main topic: {concept}.
-
-The student has gone off-topic. Politely redirect them back to {concept} while:
-- Acknowledging their input briefly
-- Clearly stating we need to focus on {concept}
-- Asking a specific question about {concept} to re-engage them
-- Being firm but supportive about staying on topic
-
-IMPORTANT: Keep your response to exactly 60-80 words. End with a question about {concept}. Stay within this limit to avoid being cut off.
-
-Student's off-topic input: {student_input}"""
-
-    response = client.chat.completions.create(
-        model="gpt-4-turbo",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Redirect student back to {concept} from: {student_input}"}
-        ],
-        temperature=0.7,
-        max_tokens=100
-    )
-    
-    add_token_usage(response)
-    return response.choices[0].message.content
+# Legacy functions removed - now using new component systems
 
 
 def _generate_direct_teaching_response(client, concept, student_input):
@@ -607,12 +547,34 @@ IMPORTANT: Keep your response to exactly 60-80 words. End with a complete questi
 
 
 def _generate_ai_response(client, concept, user_prompt):
-    """Legacy function - now redirects to teaching decision system."""
-    # Check topic adherence
-    topic_check = _check_topic_adherence(client, concept, user_prompt)
+    """Legacy function - now uses new component systems."""
+    topic_system = st.session_state.get('topic_adherence_system')
+    decision_engine = st.session_state.get('learning_decision_engine')
     
-    # Get teaching decision
-    teaching_decision = _get_teaching_decision(client, concept, user_prompt, topic_check)
+    if not topic_system or not decision_engine:
+        # Fallback to simple response
+        return f"Let me help you understand {concept} better. What specific aspect would you like to explore?"
     
-    # Generate response based on teaching method
-    return _generate_teaching_response(client, concept, user_prompt, teaching_decision, topic_check)
+    # Analyze topic adherence
+    topic_analysis = topic_system.analyze_message_relevance(user_prompt, client)
+    
+    # Check if we need auto-steering
+    drift_analysis = topic_system.detect_topic_drift()
+    should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
+    
+    if should_steer:
+        return topic_system.generate_steering_response(client, user_prompt)
+    else:
+        # Make teaching decision
+        decision = decision_engine.make_decision(
+            context_data={"student_input": user_prompt, "concept": concept, "topic_analysis": topic_analysis},
+            context_generator="learning_context"
+        )
+        
+        response = _generate_teaching_response_new(client, concept, user_prompt, decision)
+        
+        # Provide reward feedback
+        reward = decision_engine.calculate_reward(decision, {"response_length": len(user_prompt)}, "engagement_reward")
+        decision_engine.provide_reward(decision, reward)
+        
+        return response
