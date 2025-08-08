@@ -12,7 +12,8 @@ from pages.phases.utils.text_to_speech import add_simple_tts_button, render_tts_
 
 # Import new components
 from pages.phases.utils.topic_adherence_system import TopicAdherenceSystem
-from pages.phases.utils.decision_engine import DecisionEngine, Arm
+# Use the main decision engine instead of the utils one
+from decision_engine import DecisionEngine, DecisionCategory, ContextVector
 
 def initialize_debate_session():
     """Initialize enhanced session state variables for the debate-based assessment."""
@@ -46,38 +47,34 @@ def initialize_debate_session():
             "moderator_reasoning": [],
         }
     
-    # Initialize new component systems for assessment
-    concept = st.session_state.get('current_concept', 'Assessment Topic')
-    
-    if 'assessment_topic_system' not in st.session_state:
-        st.session_state.assessment_topic_system = TopicAdherenceSystem(
-            main_topic=concept,
-            lookback_window=4,  # Shorter window for assessment
-            drift_threshold=0.5,  # More strict for assessment
-            steering_threshold=0.3,
-            auto_steer=True
-        )
+            # Initialize new component systems for assessment
+        concept = st.session_state.get('current_concept', 'Assessment Topic')
+        
+        if 'assessment_topic_system' not in st.session_state:
+            try:
+                st.session_state.assessment_topic_system = TopicAdherenceSystem(
+                    main_topic=concept,
+                    lookback_window=4,  # Shorter window for assessment
+                    drift_threshold=0.5,  # More strict for assessment
+                    steering_threshold=0.3,
+                    auto_steer=True
+                )
+            except Exception as e:
+                logger.error(f"Failed to initialize Assessment TopicAdherenceSystem: {e}")
+                st.session_state.assessment_topic_system = None
     
     if 'assessment_decision_engine' not in st.session_state:
-        # Create decision engine for assessment
-        engine = DecisionEngine("assessment_engine", "LinUCB", {"n_features": 10})
-        
-        # Register assessment arms
-        assessment_arms = [
-            Arm("continue_assessment", "Continue Assessment", 
-                "Continue with current line of questioning"),
-            Arm("provide_scaffolding", "Provide Scaffolding", 
-                "Offer hints or support to help student"),
-            Arm("challenge_deeper", "Challenge Deeper", 
-                "Ask more challenging follow-up questions")
-        ]
-        engine.register_arms(assessment_arms)
-        
-        # Register context generator and reward function
-        engine.register_context_generator("assessment_context", _generate_assessment_context)
-        engine.register_reward_function("assessment_reward", _calculate_assessment_reward)
-        
-        st.session_state.assessment_decision_engine = engine
+        # Create decision engine for assessment using the main decision engine
+        embed_model = st.session_state.get('embed_model')
+        if embed_model:
+            engine = DecisionEngine(
+                embedding_model=embed_model,
+                context_dim=11,  # Based on ContextVector dimensions
+                algorithm_type="LinUCB"
+            )
+            st.session_state.assessment_decision_engine = engine
+        else:
+            st.session_state.assessment_decision_engine = None
     
     # Legacy bandit state for backward compatibility
     if 'bandit_state' not in st.session_state:
@@ -322,14 +319,34 @@ def _render_moderator_panel(client, concept, logger):
         decision_engine = st.session_state.get('assessment_decision_engine')
         topic_system = st.session_state.get('assessment_topic_system')
         
-        # Show decision engine analytics
+        # Show decision engine analytics (simplified for main decision engine)
         if decision_engine:
             st.markdown("#### 🎯 Assessment Decision Engine")
-            decision_engine.render_analytics_dashboard()
+            try:
+                # Try to get statistics from the main decision engine
+                stats = decision_engine.get_statistics(DecisionCategory.TEACHER_AI_DECISION)
+                if stats:
+                    col1, col2, col3 = st.columns(3)
+                    with col1:
+                        st.metric("Total Decisions", stats.get('total_pulls', 0))
+                    with col2:
+                        st.metric("AI Model Usage", stats.get('arm_pulls', [0, 0])[0] if 'arm_pulls' in stats else 0)
+                    with col3:
+                        st.metric("Teacher Usage", stats.get('arm_pulls', [0, 0])[1] if 'arm_pulls' in stats else 0)
+                else:
+                    st.info("Decision engine statistics not available")
+            except Exception as e:
+                st.info("Decision engine analytics not available")
         
         # Show topic adherence using new system
         if topic_system:
-            topic_system.render_adherence_dashboard()
+            try:
+                topic_system.render_adherence_dashboard()
+            except Exception as e:
+                logger.error(f"Error rendering assessment topic adherence dashboard: {e}")
+                st.info("Topic adherence analytics not available")
+        else:
+            st.info("Topic adherence system not available")
 
 
 def _handle_student_input(client, concept, prompt, logger):
@@ -367,19 +384,81 @@ def _handle_student_input(client, concept, prompt, logger):
     logger.info(f"Student input (turn {current_turn}): {prompt[:100]}...")
     
     # Use new component systems
-    topic_system = st.session_state.assessment_topic_system
+    topic_system = st.session_state.get('assessment_topic_system')
     decision_engine = st.session_state.assessment_decision_engine
     
-    # Analyze topic adherence
-    topic_analysis = topic_system.analyze_message_relevance(prompt, client, context_type="assessment")
+    # Analyze topic adherence (with error handling)
+    topic_analysis = None
+    should_steer = False
+    if topic_system:
+        try:
+            topic_analysis = topic_system.analyze_message_relevance(prompt, client)
+            drift_analysis = topic_system.detect_topic_drift()
+            should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
+        except Exception as e:
+            logger.error(f"Error in assessment topic adherence analysis: {e}")
+            # Create a default topic analysis
+            topic_analysis = type('TopicAnalysis', (), {
+                'is_on_topic': True,
+                'relevance_score': 0.8,
+                'confidence': 0.5,
+                'analysis_method': 'fallback',
+                'timestamp': datetime.now(),
+                'context_window_used': 0
+            })()
+            should_steer = False
+    else:
+        # Create a default topic analysis when topic system is not available
+        topic_analysis = type('TopicAnalysis', (), {
+            'is_on_topic': True,
+            'relevance_score': 0.8,
+            'confidence': 0.5,
+            'analysis_method': 'fallback',
+            'timestamp': datetime.now(),
+            'context_window_used': 0
+        })()
+        should_steer = False
     
-    # Check if we need auto-steering
-    drift_analysis = topic_system.detect_topic_drift()
-    should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
+    # Initialize moderator_decision to ensure it's always defined
+    moderator_decision = {
+        "action": "Continue Assessment",
+        "reasoning": "Default decision",
+        "confidence": 0.5
+    }
     
-    if should_steer:
+    if should_steer and topic_system:
         # Auto-steer back to topic
-        response_content = topic_system.generate_steering_response(client, prompt)
+        try:
+            response_content = topic_system.generate_steering_response(client, prompt)
+        except Exception as e:
+            logger.error(f"Error generating assessment steering response: {e}")
+            response_content = f"I'd like to get back to {concept}. What would you like to know about it?"
+        
+        # Update moderator decision for steering
+        moderator_decision = {
+            "action": "Topic Redirect",
+            "reasoning": "Auto-steering back to topic",
+            "confidence": 0.8
+        }
+        
+        # Add to conversation
+        debate_state["conversation"].append({
+            "role": "assistant",
+            "content": response_content,
+            "timestamp": datetime.now(),
+            "turn": current_turn,
+            "action": "topic_redirect"
+        })
+    elif should_steer and not topic_system:
+        # Fallback steering response
+        response_content = f"I'd like to get back to {concept}. What would you like to know about it?"
+        
+        # Update moderator decision for steering
+        moderator_decision = {
+            "action": "Topic Redirect",
+            "reasoning": "Fallback steering response",
+            "confidence": 0.6
+        }
         
         # Add to conversation
         debate_state["conversation"].append({
@@ -390,21 +469,59 @@ def _handle_student_input(client, concept, prompt, logger):
             "action": "topic_redirect"
         })
     else:
-        # Make assessment decision
-        decision = decision_engine.make_decision(
-            context_data={"student_input": prompt, "concept": concept, "turn": current_turn, "topic_analysis": topic_analysis},
-            context_generator="assessment_context"
-        )
-        
-        # Convert new decision to legacy format for compatibility
-        moderator_decision = {
-            "action": decision.chosen_arm.name,
-            "reasoning": f"AI Decision: {decision.chosen_arm.description}",
-            "confidence": decision.confidence
-        }
-        
-        # Store decision for reward feedback later
-        st.session_state._last_assessment_decision = decision
+        # Make assessment decision using the main decision engine
+        if decision_engine:
+            # Create context vector for assessment
+            context_vector = ContextVector(
+                gpa=3.0,  # Default values
+                past_grades_subject=75.0,
+                past_grades_category=75.0,
+                consecutive_days_study=1,
+                total_study_time=1.0,
+                preferred_learning_style="mixed",
+                attention_span=30,
+                previous_success_rate=0.75,
+                motivation_level=7,
+                time_of_day=datetime.now().hour,
+                day_of_week=datetime.now().weekday()
+            )
+            
+            # Make decision using the assessment category
+            arm_index, decision_name, cost = decision_engine.make_decision(
+                DecisionCategory.TEACHER_AI_DECISION,  # Use this category for assessment decisions
+                context_vector
+            )
+            
+            # Map the decision to assessment actions
+            if arm_index == 0:
+                action = "Continue Assessment"
+                reasoning = "AI chose to continue with current assessment approach"
+            elif arm_index == 1:
+                action = "Provide Scaffolding"
+                reasoning = "AI chose to provide additional support"
+            else:
+                action = "Challenge Deeper"
+                reasoning = "AI chose to increase challenge level"
+            
+            moderator_decision = {
+                "action": action,
+                "reasoning": reasoning,
+                "confidence": 0.8  # Default confidence
+            }
+            
+            # Store decision for reward feedback later
+            st.session_state._last_assessment_decision = {
+                "arm_index": arm_index,
+                "decision_name": decision_name,
+                "cost": cost
+            }
+        else:
+            # Fallback decision
+            moderator_decision = {
+                "action": "Continue Assessment",
+                "reasoning": "Fallback decision - continue assessment",
+                "confidence": 0.5
+            }
     
     # Agent responds at the same turn as the student (no turn increment for agent)
     if current_turn <= debate_state["max_turns"]:
@@ -422,6 +539,11 @@ def _handle_student_input(client, concept, prompt, logger):
             # Challenge student with deeper questions
             challenge = _generate_deeper_challenge(client, concept, prompt)
             _add_agent_response(challenge, current_turn, is_challenge=True)
+            
+        elif moderator_decision["action"] == "Topic Redirect":
+            # Topic redirect response was already added to conversation above
+            # No additional agent response needed
+            pass
     else:
         # Assessment complete - don't add agent response
         logger.info("Assessment complete - no agent response needed")
@@ -480,45 +602,7 @@ Let me start with a challenging scenario: Can you think of a situation where {co
 Share your thoughts and reasoning with me! 🤔"""
 
 
-def _generate_assessment_context(context_data):
-    """Generate context vector for assessment decisions."""
-    student_input = context_data.get("student_input", "")
-    concept = context_data.get("concept", "")
-    turn = context_data.get("turn", 1)
-    topic_analysis = context_data.get("topic_analysis")
-    
-    # Get conversation history
-    debate_state = st.session_state.get('debate_state', {})
-    conversation = debate_state.get('conversation', [])
-    
-    # Create feature vector
-    features = [
-        len(student_input.split()),  # Word count
-        1.0 if any(q in student_input.lower() for q in ["how", "why", "what", "when", "where"]) else 0.0,  # Question words
-        1.0 if any(uncertain in student_input.lower() for uncertain in ["maybe", "possibly", "not sure", "i think"]) else 0.0,  # Uncertainty
-        topic_analysis.relevance_score if topic_analysis else 0.7,  # Topic relevance
-        min(turn / 10.0, 1.0),  # Turn progress
-        1.0 if len(student_input) > 100 else 0.0,  # Detailed response
-        1.0 if len(conversation) > 5 else 0.0,  # Extended conversation
-        1.0 if any(complex_word in student_input.lower() for complex_word in ["because", "therefore", "however", "although"]) else 0.0,  # Complex reasoning
-        len([msg for msg in conversation if msg.get("role") == "student"]) / 10.0,  # Student engagement
-        np.random.normal(0, 0.05)  # Small random component
-    ]
-    
-    return np.array(features)
-
-
-def _calculate_assessment_reward(decision, outcome_data):
-    """Calculate reward based on assessment effectiveness."""
-    response_length = outcome_data.get("response_length", 0)
-    
-    # Simple reward based on response quality (proxy for assessment effectiveness)
-    if response_length > 50:
-        return 1.0  # Detailed, thoughtful response
-    elif response_length > 15:
-        return 0.7  # Adequate response
-    else:
-        return 0.4  # Brief response
+# These functions are no longer needed since we're using the main decision engine
 
 
 def _check_assessment_topic_adherence(client, concept, student_input):

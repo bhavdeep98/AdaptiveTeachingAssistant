@@ -11,7 +11,8 @@ from pages.phases.utils.text_to_speech import add_simple_tts_button, render_tts_
 
 # Import components
 from pages.phases.utils.topic_adherence_system import TopicAdherenceSystem
-from pages.phases.utils.decision_engine import DecisionEngine, Arm
+# Use the main decision engine instead of the utils one
+from decision_engine import DecisionEngine, DecisionCategory, ContextVector
 
 # Import database
 try:
@@ -47,34 +48,30 @@ def execute_learning_phase():
         
         # Initialize new component systems
         if 'topic_adherence_system' not in st.session_state:
-            st.session_state.topic_adherence_system = TopicAdherenceSystem(
-                main_topic=concept,
-                lookback_window=5,  # Look back 5 messages for context
-                drift_threshold=0.6,
-                steering_threshold=0.4,
-                auto_steer=True
-            )
+            try:
+                st.session_state.topic_adherence_system = TopicAdherenceSystem(
+                    main_topic=concept,
+                    lookback_window=5,  # Look back 5 messages for context
+                    drift_threshold=0.6,
+                    steering_threshold=0.4,
+                    auto_steer=True
+                )
+            except Exception as e:
+                logger.error(f"Failed to initialize TopicAdherenceSystem: {e}")
+                st.session_state.topic_adherence_system = None
         
         if 'learning_decision_engine' not in st.session_state:
-            # Create decision engine with context features
-            engine = DecisionEngine("learning_engine", "LinUCB", {"n_features": 8})
-            
-            # Register learning arms
-            learning_arms = [
-                Arm("direct_teaching", "Direct Teaching", 
-                    "Provide direct instruction through lectures and explanations"),
-                Arm("indirect_teaching", "Indirect Teaching", 
-                    "Guide student through discovery and problem-solving")
-            ]
-            engine.register_arms(learning_arms)
-            
-            # Register context generator
-            engine.register_context_generator("learning_context", _generate_learning_context)
-            
-            # Register reward function
-            engine.register_reward_function("engagement_reward", _calculate_engagement_reward)
-            
-            st.session_state.learning_decision_engine = engine
+            # Create decision engine for learning using the main decision engine
+            embed_model = st.session_state.get('embed_model')
+            if embed_model:
+                engine = DecisionEngine(
+                    embedding_model=embed_model,
+                    context_dim=11,  # Based on ContextVector dimensions
+                    algorithm_type="LinUCB"
+                )
+                st.session_state.learning_decision_engine = engine
+            else:
+                st.session_state.learning_decision_engine = None
         
         # Process uploaded materials and web links for context
         materials_context = ""
@@ -363,34 +360,93 @@ def _render_learning_interface(client, concept, logger):
         logger.info(f"Student input: {prompt[:100]}...")
         
         # Use new component systems
-        topic_system = st.session_state.topic_adherence_system
+        topic_system = st.session_state.get('topic_adherence_system')
         decision_engine = st.session_state.learning_decision_engine
         
-        # Analyze topic adherence
-        topic_analysis = topic_system.analyze_message_relevance(prompt, client)
-        
-        # Check if we need auto-steering
-        drift_analysis = topic_system.detect_topic_drift()
-        should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
+        # Analyze topic adherence (with error handling)
+        topic_analysis = None
+        should_steer = False
+        if topic_system:
+            try:
+                topic_analysis = topic_system.analyze_message_relevance(prompt, client)
+                drift_analysis = topic_system.detect_topic_drift()
+                should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
+            except Exception as e:
+                logger.error(f"Error in topic adherence analysis: {e}")
+                # Create a default topic analysis
+                topic_analysis = type('TopicAnalysis', (), {
+                    'is_on_topic': True,
+                    'relevance_score': 0.8,
+                    'confidence': 0.5,
+                    'analysis_method': 'fallback',
+                    'timestamp': datetime.now(),
+                    'context_window_used': 0
+                })()
+                should_steer = False
+        else:
+            # Create a default topic analysis when topic system is not available
+            topic_analysis = type('TopicAnalysis', (), {
+                'is_on_topic': True,
+                'relevance_score': 0.8,
+                'confidence': 0.5,
+                'analysis_method': 'fallback',
+                'timestamp': datetime.now(),
+                'context_window_used': 0
+            })()
+            should_steer = False
         
         # Generate AI response
         with st.chat_message("assistant"):
             with st.spinner("Teaching..."):
-                if should_steer:
+                if should_steer and topic_system:
                     # Auto-steer back to topic
-                    response_content = topic_system.generate_steering_response(client, prompt)
+                    try:
+                        response_content = topic_system.generate_steering_response(client, prompt)
+                    except Exception as e:
+                        logger.error(f"Error generating steering response: {e}")
+                        response_content = f"I'd like to get back to {concept}. What would you like to know about it?"
+                elif should_steer and not topic_system:
+                    # Fallback steering response
+                    response_content = f"I'd like to get back to {concept}. What would you like to know about it?"
                 else:
-                    # Make teaching decision and generate response
-                    decision = decision_engine.make_decision(
-                        context_data={"student_input": prompt, "concept": concept, "topic_analysis": topic_analysis},
-                        context_generator="learning_context"
-                    )
-                    
-                    response_content = _generate_teaching_response_new(client, concept, prompt, decision)
-                    
-                    # Simulate reward (in real use, this would be based on student engagement)
-                    reward = decision_engine.calculate_reward(decision, {"response_length": len(prompt)}, "engagement_reward")
-                    decision_engine.provide_reward(decision, reward)
+                    # Make teaching decision using the main decision engine
+                    if decision_engine:
+                        # Create context vector for learning
+                        context_vector = ContextVector(
+                            gpa=3.0,  # Default values
+                            past_grades_subject=75.0,
+                            past_grades_category=75.0,
+                            consecutive_days_study=1,
+                            total_study_time=1.0,
+                            preferred_learning_style="mixed",
+                            attention_span=30,
+                            previous_success_rate=0.75,
+                            motivation_level=7,
+                            time_of_day=datetime.now().hour,
+                            day_of_week=datetime.now().weekday()
+                        )
+                        
+                        # Make decision using the teaching category
+                        arm_index, decision_name, cost = decision_engine.make_decision(
+                            DecisionCategory.TEACHER_AI_DECISION,  # Use this category for teaching decisions
+                            context_vector
+                        )
+                        
+                        # Generate response based on decision
+                        if arm_index == 0:
+                            response_content = _generate_direct_teaching_response(client, concept, prompt)
+                        else:
+                            response_content = _generate_indirect_teaching_response(client, concept, prompt)
+                        
+                        # Store decision for reward feedback later
+                        st.session_state._last_learning_decision = {
+                            "arm_index": arm_index,
+                            "decision_name": decision_name,
+                            "cost": cost
+                        }
+                    else:
+                        # Fallback response
+                        response_content = _generate_direct_teaching_response(client, concept, prompt)
                 
                 st.markdown(response_content)
                 
@@ -414,75 +470,57 @@ def _render_teaching_panel(client, concept, logger):
         decision_engine = st.session_state.get('learning_decision_engine')
         topic_system = st.session_state.get('topic_adherence_system')
         
-        # Show latest decision if available
-        if decision_engine and decision_engine.decisions:
-            latest_decision = decision_engine.decisions[-1]
-            
-            with st.container():
-                st.markdown("#### 🧠 Latest Teaching Decision")
-                
-                st.markdown("**Method Chosen:**")
-                st.markdown(f"🎯 {latest_decision.chosen_arm.name}")
-                
-                st.markdown("**Confidence:**")
-                st.progress(latest_decision.confidence, text=f"{latest_decision.confidence:.1%}")
-                
-                st.markdown("**Exploration Factor:**")
-                exploration_text = "Exploring" if latest_decision.exploration_factor > 0.5 else "Exploiting"
-                st.markdown(f"📊 {exploration_text} ({latest_decision.exploration_factor:.2f})")
+        # Show latest decision if available (simplified for main decision engine)
+        if decision_engine:
+            # Get the last decision from session state
+            last_decision = st.session_state.get('_last_learning_decision')
+            if last_decision:
+                with st.container():
+                    st.markdown("#### 🧠 Latest Teaching Decision")
+                    
+                    st.markdown("**Method Chosen:**")
+                    method_name = "Direct Teaching" if last_decision["arm_index"] == 0 else "Indirect Teaching"
+                    st.markdown(f"🎯 {method_name}")
+                    
+                    st.markdown("**Decision Name:**")
+                    st.markdown(f"📊 {last_decision['decision_name']}")
+                    
+                    st.markdown("**Cost:**")
+                    st.markdown(f"💰 ${last_decision['cost']:.3f}")
+            else:
+                st.info("No recent teaching decisions available")
         
-        # Show decision engine analytics
+        # Show decision engine analytics (simplified for main decision engine)
         if decision_engine:
             st.markdown("#### 🎯 Decision Engine")
-            decision_engine.render_analytics_dashboard()
+            try:
+                # Try to get statistics from the main decision engine
+                stats = decision_engine.get_statistics(DecisionCategory.TEACHER_AI_DECISION)
+                if stats:
+                    col1, col2, col3 = st.columns(3)
+                    with col1:
+                        st.metric("Total Decisions", stats.get('total_pulls', 0))
+                    with col2:
+                        st.metric("AI Model Usage", stats.get('arm_pulls', [0, 0])[0] if 'arm_pulls' in stats else 0)
+                    with col3:
+                        st.metric("Teacher Usage", stats.get('arm_pulls', [0, 0])[1] if 'arm_pulls' in stats else 0)
+                else:
+                    st.info("Decision engine statistics not available")
+            except Exception as e:
+                st.info("Decision engine analytics not available")
         
         # Show topic adherence using new system
         if topic_system:
-            topic_system.render_adherence_dashboard()
+            try:
+                topic_system.render_adherence_dashboard()
+            except Exception as e:
+                logger.error(f"Error rendering topic adherence dashboard: {e}")
+                st.info("Topic adherence analytics not available")
+        else:
+            st.info("Topic adherence system not available")
 
 
-def _generate_learning_context(context_data):
-    """Generate context vector for learning decisions."""
-    student_input = context_data.get("student_input", "")
-    concept = context_data.get("concept", "")
-    topic_analysis = context_data.get("topic_analysis")
-    
-    # Create feature vector
-    features = [
-        len(student_input.split()),  # Word count
-        1.0 if any(q in student_input.lower() for q in ["how", "why", "what"]) else 0.0,  # Question words
-        1.0 if any(req in student_input.lower() for req in ["example", "show me", "practice"]) else 0.0,  # Request examples
-        topic_analysis.relevance_score if topic_analysis else 0.7,  # Topic relevance
-        len(st.session_state.get('learning_messages', [])) / 10.0,  # Conversation progress
-        1.0 if len(student_input) > 50 else 0.0,  # Long response
-        1.0 if "confused" in student_input.lower() or "don't understand" in student_input.lower() else 0.0,  # Confusion
-        np.random.normal(0, 0.1)  # Small random component
-    ]
-    
-    return np.array(features)
-
-
-def _calculate_engagement_reward(decision, outcome_data):
-    """Calculate reward based on student engagement indicators."""
-    response_length = outcome_data.get("response_length", 0)
-    
-    # Simple reward based on response length (proxy for engagement)
-    if response_length > 20:
-        return 1.0  # High engagement
-    elif response_length > 5:
-        return 0.7  # Medium engagement  
-    else:
-        return 0.3  # Low engagement
-
-
-def _generate_teaching_response_new(client, concept, student_input, decision):
-    """Generate teaching response using new decision system."""
-    method = decision.chosen_arm.id
-    
-    if method == "direct_teaching":
-        return _generate_direct_teaching_response(client, concept, student_input)
-    else:
-        return _generate_indirect_teaching_response(client, concept, student_input)
+# These functions are no longer needed since we're using the main decision engine
 
 
 # Legacy functions removed - now using new component systems
@@ -547,7 +585,7 @@ IMPORTANT: Keep your response to exactly 60-80 words. End with a complete questi
 
 
 def _generate_ai_response(client, concept, user_prompt):
-    """Legacy function - now uses new component systems."""
+    """Legacy function - now uses new component systems with error handling."""
     topic_system = st.session_state.get('topic_adherence_system')
     decision_engine = st.session_state.get('learning_decision_engine')
     
@@ -555,26 +593,43 @@ def _generate_ai_response(client, concept, user_prompt):
         # Fallback to simple response
         return f"Let me help you understand {concept} better. What specific aspect would you like to explore?"
     
-    # Analyze topic adherence
-    topic_analysis = topic_system.analyze_message_relevance(user_prompt, client)
-    
-    # Check if we need auto-steering
-    drift_analysis = topic_system.detect_topic_drift()
-    should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
-    
-    if should_steer:
-        return topic_system.generate_steering_response(client, user_prompt)
-    else:
-        # Make teaching decision
-        decision = decision_engine.make_decision(
-            context_data={"student_input": user_prompt, "concept": concept, "topic_analysis": topic_analysis},
-            context_generator="learning_context"
-        )
+    try:
+        # Analyze topic adherence
+        topic_analysis = topic_system.analyze_message_relevance(user_prompt, client)
         
-        response = _generate_teaching_response_new(client, concept, user_prompt, decision)
+        # Check if we need auto-steering
+        drift_analysis = topic_system.detect_topic_drift()
+        should_steer = topic_system.should_auto_steer(topic_analysis, drift_analysis)
         
-        # Provide reward feedback
-        reward = decision_engine.calculate_reward(decision, {"response_length": len(user_prompt)}, "engagement_reward")
-        decision_engine.provide_reward(decision, reward)
-        
-        return response
+        if should_steer:
+            return topic_system.generate_steering_response(client, user_prompt)
+        else:
+            # Make teaching decision using the main decision engine
+            context_vector = ContextVector(
+                gpa=3.0,  # Default values
+                past_grades_subject=75.0,
+                past_grades_category=75.0,
+                consecutive_days_study=1,
+                total_study_time=1.0,
+                preferred_learning_style="mixed",
+                attention_span=30,
+                previous_success_rate=0.75,
+                motivation_level=7,
+                time_of_day=datetime.now().hour,
+                day_of_week=datetime.now().weekday()
+            )
+            
+            # Make decision using the teaching category
+            arm_index, decision_name, cost = decision_engine.make_decision(
+                DecisionCategory.TEACHER_AI_DECISION,  # Use this category for teaching decisions
+                context_vector
+            )
+            
+            # Generate response based on decision
+            if arm_index == 0:
+                return _generate_direct_teaching_response(client, concept, user_prompt)
+            else:
+                return _generate_indirect_teaching_response(client, concept, user_prompt)
+    except Exception as e:
+        # Fallback response if any error occurs
+        return f"Let me help you understand {concept} better. What specific aspect would you like to explore?"
