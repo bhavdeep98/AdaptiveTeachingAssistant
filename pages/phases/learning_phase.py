@@ -196,14 +196,78 @@ def execute_learning_phase():
         
         # Display chat interface only if conversation has started
         if st.session_state.conversation_started:
-            # Two-column layout for learning interface
+            # Initialize learning tracking system
+            if 'learning_tracking_system' not in st.session_state:
+                from pages.utils.learning_tracking_system import LearningTrackingSystem
+                st.session_state.learning_tracking_system = LearningTrackingSystem()
+                
+                # Add sample data for demonstration if no real data exists
+                if not st.session_state.get('authenticated') or not st.session_state.get('username'):
+                    # Add sample data for demonstration
+                    sample_data = {
+                        "Basic Concepts": {
+                            'knowledge_score': 85.0,
+                            'time_spent': 20.0,
+                            'interactions': 12,
+                            'last_updated': '2024-01-15T10:30:00Z'
+                        },
+                        "Advanced Topics": {
+                            'knowledge_score': 45.0,
+                            'time_spent': 8.0,
+                            'interactions': 5,
+                            'last_updated': '2024-01-15T09:00:00Z'
+                        },
+                        "Practical Applications": {
+                            'knowledge_score': 70.0,
+                            'time_spent': 15.0,
+                            'interactions': 8,
+                            'last_updated': '2024-01-15T11:00:00Z'
+                        }
+                    }
+                    
+                    for subtopic, data in sample_data.items():
+                        st.session_state.learning_tracking_system.update_progress(subtopic, data)
+                    
+                    logger.info("Added sample data for demonstration")
+            
+            # Load existing progress data
+            try:
+                if st.session_state.get('authenticated') and st.session_state.get('username'):
+                    from shared_database import UserDatabase
+                    db = UserDatabase()
+                    subject = st.session_state.get('current_subject', 'General')
+                    subtopic_stats = db.get_subtopic_progress(st.session_state.username, subject, concept)
+                    
+                    # Update learning tracking system with existing data
+                    for subtopic, stats in subtopic_stats.items():
+                        st.session_state.learning_tracking_system.update_progress(subtopic, stats)
+                    
+                    # Debug: Log the number of subtopics loaded
+                    logger.info(f"Loaded {len(subtopic_stats)} subtopics for learning tracking system")
+                else:
+                    logger.info("User not authenticated, skipping progress loading")
+            except Exception as e:
+                logger.error(f"Error loading existing progress: {e}")
+            
+            # Two-column layout with tabs for right panel
             col1, col2 = st.columns([2, 1])
             
             with col1:
                 _render_learning_interface(client, concept, logger)
             
             with col2:
-                _render_teaching_panel(client, concept, logger)
+                # Right panel with tabs for teaching analysis and mind map
+                tab1, tab2 = st.tabs(["🎓 Teaching Analysis", "🧠 Learning Mind Map"])
+                
+                with tab1:
+                    # Original teaching analysis panel
+                    _render_teaching_panel(client, concept, logger)
+                
+                with tab2:
+                    # New mind map panel
+                    from pages.utils.mind_map_panel import MindMapPanel
+                    mind_map_panel = MindMapPanel(st.session_state.learning_tracking_system)
+                    mind_map_panel.render()
         
         # Assessment option only shows if conversation has started
         if st.session_state.conversation_started:
@@ -304,6 +368,11 @@ def _start_conversation_with_strategy(client, concept, materials_context, strate
                 db = UserDatabase()
                 subtopic_stats = db.get_subtopic_progress(st.session_state.username, subject, concept)
                 if subtopic_stats:
+                    # Update learning tracking system with existing data
+                    if 'learning_tracking_system' in st.session_state:
+                        for subtopic, stats in subtopic_stats.items():
+                            st.session_state.learning_tracking_system.update_progress(subtopic, stats)
+                    
                     with st.expander("🧭 Mind Map • Subtopics Progress", expanded=True):
                         # Simple textual mind map listing by progress
                         st.caption("Tracked by time, interactions, and knowledge score")
@@ -491,6 +560,16 @@ def _render_learning_interface(client, concept, logger):
                 if focus_sub:
                     db = UserDatabase()
                     db.upsert_subtopic_progress(st.session_state.username, subject_local, concept, focus_sub, add_time_minutes=delta_min, add_interactions=1)
+                    
+                    # Update learning tracking system
+                    if 'learning_tracking_system' in st.session_state:
+                        # Get current progress for this subtopic
+                        current_progress = db.get_subtopic_progress(
+                            st.session_state.username, subject_local, concept
+                        ).get(focus_sub, {})
+                        
+                        # Update the learning tracking system
+                        st.session_state.learning_tracking_system.update_progress(focus_sub, current_progress)
         except Exception:
             pass
         
@@ -717,6 +796,16 @@ def _render_learning_interface(client, concept, logger):
                                 add_interactions=1,
                                 knowledge_score=None
                             )
+                            
+                            # Update learning tracking system
+                            if 'learning_tracking_system' in st.session_state:
+                                # Get current progress for this subtopic
+                                current_progress = db.get_subtopic_progress(
+                                    st.session_state.username, subject, concept
+                                ).get(sub, {})
+                                
+                                # Update the learning tracking system
+                                st.session_state.learning_tracking_system.update_progress(sub, current_progress)
         except Exception:
             # Non-fatal
             pass
