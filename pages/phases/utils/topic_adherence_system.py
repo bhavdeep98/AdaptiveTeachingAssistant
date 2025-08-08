@@ -211,7 +211,10 @@ class TopicAdherenceSystem:
         if len(self.message_history) > 1:
             recent_context = f"\nRecent conversation context: {list(self.message_history)[-3:]}"
         
-        system_prompt = f"""You are an AI assistant helping steer a conversation back to the main topic: {self.main_topic}.
+        teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+        ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+        
+        system_prompt = f"""You are an AI assistant helping steer a conversation back to the main topic: {self.main_topic}.{ti_block}
 
 The conversation has drifted off-topic. Generate a natural, friendly response that:
 1. Briefly acknowledges the off-topic comment

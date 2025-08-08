@@ -202,6 +202,9 @@ def _save_to_session_state(conversation_id, concept, messages, username):
 
 def get_feynman_explanation(client, concept, previous_feedback="", grade_level=10):
     """Generates a structured explanation using the improved Feynman prompt, tailored to grade_level."""
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    
     context_prompt = ""
     if previous_feedback:
         context_prompt = f"""
@@ -230,7 +233,7 @@ def get_feynman_explanation(client, concept, previous_feedback="", grade_level=1
     prompt = f"""{context_prompt}
 
     <instructions>
-    You are an expert teacher using the Feynman Technique to explain {concept} to a grade {grade_level} student. 
+    You are an expert teacher using the Feynman Technique to explain {concept} to a grade {grade_level} student.{ti_block}
 
     Language Level: {language_guidance}
 

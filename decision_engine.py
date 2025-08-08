@@ -95,6 +95,22 @@ class ContextVector:
             "mixed": 0.5
         }
         return style_map.get(self.preferred_learning_style, 0.5)
+    
+    def to_dict(self) -> dict:
+        """Convert context to dictionary for JSON serialization."""
+        return {
+            'gpa': self.gpa,
+            'past_grades_subject': self.past_grades_subject,
+            'past_grades_category': self.past_grades_category,
+            'consecutive_days_study': self.consecutive_days_study,
+            'total_study_time': self.total_study_time,
+            'preferred_learning_style': self.preferred_learning_style,
+            'attention_span': self.attention_span,
+            'previous_success_rate': self.previous_success_rate,
+            'motivation_level': self.motivation_level,
+            'time_of_day': self.time_of_day,
+            'day_of_week': self.day_of_week
+        }
 
 
 class RewardCalculator:
@@ -412,6 +428,195 @@ class DecisionEngine:
         # This method is kept for interface compatibility but doesn't actually load
         logger.warning("Model persistence not supported for contextual bandits algorithms")
         logger.info(f"Model loading requested for {filepath} but not implemented")
+
+    def save_state(self, filepath: str):
+        """Save the decision engine state."""
+        # Note: Contextual bandits algorithms are not easily serializable
+        # This method is kept for interface compatibility but doesn't actually save
+        logger.warning("Model persistence not supported for contextual bandits algorithms")
+        logger.info(f"Model persistence requested for {filepath} but not implemented")
+    
+    def load_state(self, filepath: str):
+        """Load the decision engine state."""
+        # Note: Contextual bandits algorithms are not easily serializable
+        # This method is kept for interface compatibility but doesn't actually load
+        logger.warning("Model persistence not supported for contextual bandits algorithms")
+        logger.info(f"Model loading requested for {filepath} but not implemented")
+
+    def save_algorithm_state_to_db(self, db_instance, username: str, subject: str, topic: str, category: DecisionCategory):
+        """Save the complete algorithm state to database for persistence."""
+        try:
+            algorithm = self.algorithms.get(category)
+            if not algorithm:
+                logger.warning(f"No algorithm found for category {category}")
+                return False
+
+            # Extract algorithm parameters based on type
+            algorithm_type = self.algorithm_type
+            arm_count = self.category_arms.get(category, 2)
+            feature_dimension = self.context_dim
+
+            # For LinUCB, we need to extract A matrices and b vectors
+            if hasattr(algorithm, 'A') and hasattr(algorithm, 'b'):
+                A_matrices = algorithm.A
+                b_vectors = algorithm.b
+            else:
+                # Fallback for other algorithm types
+                A_matrices = [np.identity(feature_dimension) for _ in range(arm_count)]
+                b_vectors = [np.zeros(feature_dimension) for _ in range(arm_count)]
+
+            # Extract additional parameters if available
+            arm_pulls = getattr(algorithm, 'n_arms_pulled', [0] * arm_count)
+            arm_rewards = getattr(algorithm, 'rewards', [0.0] * arm_count)
+            algorithm_params = {
+                'alpha': getattr(algorithm, 'alpha', 1.0),
+                'n_choices': getattr(algorithm, 'nchoices', arm_count)
+            }
+
+            return db_instance.save_algorithm_state(
+                username=username,
+                subject=subject,
+                topic=topic,
+                category=category.value,
+                algorithm_type=algorithm_type,
+                arm_count=arm_count,
+                feature_dimension=feature_dimension,
+                A_matrices=A_matrices,
+                b_vectors=b_vectors,
+                arm_pulls=arm_pulls,
+                arm_rewards=arm_rewards,
+                algorithm_params=algorithm_params
+            )
+        except Exception as e:
+            logger.error(f"Error saving algorithm state: {e}")
+            return False
+
+    def load_algorithm_state_from_db(self, db_instance, username: str, subject: str, topic: str, category: DecisionCategory):
+        """Load the complete algorithm state from database for warm-starting."""
+        try:
+            state = db_instance.load_algorithm_state(username, subject, topic, category.value)
+            if not state:
+                logger.info(f"No saved state found for {category.value}")
+                return False
+
+            # Recreate algorithm with saved state
+            algorithm = self._create_algorithm(state['arm_count'])
+            
+            # Restore algorithm state if possible
+            if hasattr(algorithm, 'A') and hasattr(algorithm, 'b'):
+                algorithm.A = state['A_matrices']
+                algorithm.b = state['b_vectors']
+            
+            # Restore additional parameters if available
+            if hasattr(algorithm, 'n_arms_pulled'):
+                algorithm.n_arms_pulled = state['arm_pulls']
+            if hasattr(algorithm, 'rewards'):
+                algorithm.rewards = state['arm_rewards']
+
+            # Update the algorithm in our dictionary
+            self.algorithms[category] = algorithm
+            
+            logger.info(f"Successfully loaded algorithm state for {category.value}")
+            return True
+        except Exception as e:
+            logger.error(f"Error loading algorithm state: {e}")
+            return False
+
+    def generate_decision_reasoning(self, category: DecisionCategory, context_vector: ContextVector, 
+                                  arm_index: int, decision_name: str, cost: float) -> str:
+        """Generate human-readable reasoning for the decision made."""
+        try:
+            algorithm = self.algorithms.get(category)
+            if not algorithm:
+                return "No algorithm available for this decision category."
+
+            # Get algorithm statistics
+            arm_stats = self.get_arm_statistics(category)
+            
+            # Generate reasoning based on algorithm type and context
+            reasoning_parts = []
+            
+            # Context-based reasoning
+            context_features = context_vector.to_dict()
+            high_impact_features = []
+            for feature, value in context_features.items():
+                if feature in ['gpa', 'motivation_level', 'attention_span'] and value > 7:
+                    high_impact_features.append(f"{feature}: {value}")
+                elif feature in ['previous_success_rate'] and value > 0.8:
+                    high_impact_features.append(f"{feature}: {value:.2f}")
+            
+            if high_impact_features:
+                reasoning_parts.append(f"Student shows strong indicators: {', '.join(high_impact_features)}")
+            
+            # Algorithm-specific reasoning
+            if self.algorithm_type == "LinUCB":
+                if arm_stats.get('total_pulls', 0) < 10:
+                    reasoning_parts.append("Algorithm is still exploring due to limited data")
+                else:
+                    best_arm = max(range(len(arm_stats.get('avg_rewards', [0]))), 
+                                 key=lambda i: arm_stats.get('avg_rewards', [0])[i])
+                    if arm_index == best_arm:
+                        reasoning_parts.append("Selected best-performing arm based on historical performance")
+                    else:
+                        reasoning_parts.append("Exploration: selected alternative arm to gather more data")
+            
+            elif self.algorithm_type == "EpsilonGreedy":
+                epsilon = getattr(algorithm, 'current_epsilon', 0.1)
+                if epsilon > 0.05:
+                    reasoning_parts.append(f"Exploration phase (ε={epsilon:.3f}): exploring to discover better strategies")
+                else:
+                    reasoning_parts.append("Exploitation phase: using learned best strategy")
+            
+            # Cost-based reasoning
+            if cost > 0.05:
+                reasoning_parts.append(f"Higher cost strategy (${cost:.3f}) selected for potentially better learning outcomes")
+            else:
+                reasoning_parts.append(f"Cost-effective strategy (${cost:.3f}) chosen")
+            
+            # Decision-specific reasoning
+            if category == DecisionCategory.TEACHER_AI_DECISION:
+                if arm_index == 0:  # AI Model
+                    reasoning_parts.append("AI teaching model selected for consistent, personalized instruction")
+                else:  # Human Teacher
+                    reasoning_parts.append("Human teacher approach selected for complex, nuanced explanations")
+            
+            return " | ".join(reasoning_parts) if reasoning_parts else "Decision made based on current algorithm state"
+            
+        except Exception as e:
+            logger.error(f"Error generating decision reasoning: {e}")
+            return "Decision reasoning unavailable"
+
+    def get_arm_statistics(self, category: DecisionCategory) -> Dict[str, Any]:
+        """Get detailed statistics for arms in a category."""
+        try:
+            algorithm = self.algorithms.get(category)
+            if not algorithm:
+                return {}
+
+            arm_count = self.category_arms.get(category, 2)
+            stats = {
+                'total_pulls': 0,
+                'arm_pulls': [0] * arm_count,
+                'avg_rewards': [0.0] * arm_count,
+                'total_rewards': [0.0] * arm_count
+            }
+
+            # Extract statistics based on algorithm type
+            if hasattr(algorithm, 'n_arms_pulled'):
+                stats['arm_pulls'] = algorithm.n_arms_pulled
+                stats['total_pulls'] = sum(algorithm.n_arms_pulled)
+            
+            if hasattr(algorithm, 'rewards'):
+                stats['total_rewards'] = algorithm.rewards
+                stats['avg_rewards'] = [
+                    stats['total_rewards'][i] / max(1, stats['arm_pulls'][i]) 
+                    for i in range(arm_count)
+                ]
+
+            return stats
+        except Exception as e:
+            logger.error(f"Error getting arm statistics: {e}")
+            return {}
 
 
 # Convenience function for Streamlit integration

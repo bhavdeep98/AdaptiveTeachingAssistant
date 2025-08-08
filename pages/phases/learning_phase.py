@@ -41,6 +41,7 @@ def execute_learning_phase():
             st.stop()
         
         concept = st.session_state.current_concept
+        subject = st.session_state.get('current_subject', 'General')
         logger.info(f"Learning phase for concept: {concept}")
         
         # Initialize session variables for learning phase
@@ -60,8 +61,16 @@ def execute_learning_phase():
                 logger.error(f"Failed to initialize TopicAdherenceSystem: {e}")
                 st.session_state.topic_adherence_system = None
         
+        # Debug logging for decision engine
+        decision_engine = st.session_state.get('learning_decision_engine')
+        logger.info(f"Learning phase - Decision engine exists: {decision_engine is not None}")
+        if decision_engine:
+            logger.info(f"Learning phase - Decision engine algorithms: {list(decision_engine.algorithms.keys())}")
+        
+        # Ensure decision engine is initialized (should be done in session_utils)
         if 'learning_decision_engine' not in st.session_state:
-            # Create decision engine for learning using the main decision engine
+            logger.warning("Decision engine not found in session state - this should be initialized in session_utils")
+            # Fallback initialization
             embed_model = st.session_state.get('embed_model')
             if embed_model:
                 engine = DecisionEngine(
@@ -70,8 +79,71 @@ def execute_learning_phase():
                     algorithm_type="LinUCB"
                 )
                 st.session_state.learning_decision_engine = engine
+                logger.info("Fallback decision engine initialization completed")
             else:
                 st.session_state.learning_decision_engine = None
+                logger.error("No embedding model available for decision engine")
+        
+        # Ensure required algorithm category is present
+        if st.session_state.learning_decision_engine:
+            try:
+                if DecisionCategory.TEACHER_AI_DECISION not in st.session_state.learning_decision_engine.algorithms:
+                    logger.warning("TEACHER_AI_DECISION not found in algorithms, resetting")
+                    st.session_state.learning_decision_engine.reset()
+            except Exception as e:
+                logger.error(f"Error ensuring algorithm category: {e}")
+                # Best effort recovery
+                pass
+
+        # Warm start decision engine from persisted events (best-effort)
+        try:
+            from shared_database import UserDatabase
+            if st.session_state.get('authenticated') and st.session_state.get('username') and st.session_state.learning_decision_engine:
+                db = UserDatabase()
+                
+                # Load algorithm state first
+                st.session_state.learning_decision_engine.load_algorithm_state_from_db(
+                    db, st.session_state.username, subject, concept, DecisionCategory.TEACHER_AI_DECISION
+                )
+                
+                # Then load historical events for additional context
+                events = db.load_policy_events(
+                    username=st.session_state.username,
+                    subject=subject,
+                    topic=concept,
+                    category=DecisionCategory.TEACHER_AI_DECISION.value,
+                    limit=500
+                )
+                if events:
+                    # Replay events to update algorithm
+                    for evt in events:
+                        ctx_fields = evt.get('context_fields', {})
+                        context_vector = ContextVector(
+                            gpa=ctx_fields.get('gpa', 3.0),
+                            past_grades_subject=ctx_fields.get('past_grades_subject', 75.0),
+                            past_grades_category=ctx_fields.get('past_grades_category', 75.0),
+                            consecutive_days_study=ctx_fields.get('consecutive_days_study', 1),
+                            total_study_time=ctx_fields.get('total_study_time', 1.0),
+                            preferred_learning_style=ctx_fields.get('preferred_learning_style', 'mixed'),
+                            attention_span=ctx_fields.get('attention_span', 30),
+                            previous_success_rate=ctx_fields.get('previous_success_rate', 0.75),
+                            motivation_level=ctx_fields.get('motivation_level', 7),
+                            time_of_day=ctx_fields.get('time_of_day', 12),
+                            day_of_week=ctx_fields.get('day_of_week', 1)
+                        )
+                        reward = evt.get('reward')
+                        if reward is not None:
+                            st.session_state.learning_decision_engine.update_with_feedback(
+                                DecisionCategory.TEACHER_AI_DECISION,
+                                evt['arm_index'],
+                                context_vector,
+                                evt.get('learning_score', 70.0),
+                                evt.get('cost', 0.01),
+                                evt.get('time_spent', 1.0)
+                            )
+                    logger.info(f"Warm-started decision engine with {len(events)} historical events")
+        except Exception as e:
+            logger.error(f"Error during warm start: {e}")
         
         # Process uploaded materials and web links for context
         materials_context = ""
@@ -99,6 +171,26 @@ def execute_learning_phase():
         
         # Initialize conversation state but don't start automatically
         if not st.session_state.conversation_started:
+            # Suggest resume point based on least explored subtopic (if any)
+            try:
+                subject = st.session_state.get('current_subject', 'General')
+                if st.session_state.get('authenticated') and st.session_state.get('username'):
+                    db = UserDatabase()
+                    subtopic_stats = db.get_subtopic_progress(st.session_state.username, subject, concept)
+                    if subtopic_stats:
+                        # Choose least explored by (knowledge_score asc, time_spent asc)
+                        def score_item(item):
+                            s = item[1]
+                            return (s.get('knowledge_score', 0.0), s.get('time_spent', 0.0))
+                        least = sorted(subtopic_stats.items(), key=score_item)[0]
+                        st.info(f"📌 Resume from least explored subtopic: {least[0]}")
+                        if st.button("Resume here", key="resume_least_explored"):
+                            st.session_state.resume_subtopic = least[0]
+                            # Prefer deep dive for resuming
+                            _start_conversation_with_strategy(client, concept, materials_context, "deep_dive", logger)
+                            st.rerun()
+            except Exception:
+                pass
             # Display learning strategy options before starting conversation
             _display_learning_strategy_options(client, concept, materials_context, logger)
         
@@ -198,7 +290,27 @@ def _start_conversation_with_strategy(client, concept, materials_context, strate
         teacher_intro = _generate_study_plan_intro(client, concept, materials_context)
     elif strategy == "deep_dive":
         # Generate a deep dive explanation approach
-        teacher_intro = _generate_deep_dive_intro(client, concept, materials_context)
+        focus_note = ""
+        if st.session_state.get('resume_subtopic'):
+            focus_note = f"\n\nFocus first on subtopic: {st.session_state.resume_subtopic}"
+        teacher_intro = _generate_deep_dive_intro(client, concept + focus_note, materials_context)
+        # Set current focus subtopic for progress tracking
+        if st.session_state.get('resume_subtopic'):
+            st.session_state.current_focus_subtopic = st.session_state.resume_subtopic
+        # When entering deep dive, load subtopics learned so far and display mind map
+        try:
+            subject = st.session_state.get('current_subject', 'General')
+            if st.session_state.get('authenticated') and st.session_state.get('username'):
+                db = UserDatabase()
+                subtopic_stats = db.get_subtopic_progress(st.session_state.username, subject, concept)
+                if subtopic_stats:
+                    with st.expander("🧭 Mind Map • Subtopics Progress", expanded=True):
+                        # Simple textual mind map listing by progress
+                        st.caption("Tracked by time, interactions, and knowledge score")
+                        for sub, stats in subtopic_stats.items():
+                            st.markdown(f"- **{sub}** · ⏱️ {int(stats['time_spent'])}m · 💬 {stats['interactions']} · 🎓 {int(stats['knowledge_score'])}/100")
+        except Exception:
+            pass
     elif strategy == "question_mode":
         # Generate a question-prompting approach
         teacher_intro = _generate_question_mode_intro(concept, materials_context)
@@ -211,7 +323,9 @@ def _start_conversation_with_strategy(client, concept, materials_context, strate
 
 def _generate_study_plan_intro(client, concept, materials_context):
     """Generate introduction for study plan strategy."""
-    system_prompt = f"""You are a professional teacher creating a structured study plan for a student learning {concept}.
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    system_prompt = f"""You are a professional teacher creating a structured study plan for a student learning {concept}.{ti_block}
 
 Teaching approach:
 - Present a clear, organized learning plan
@@ -256,7 +370,9 @@ Which section would you like to begin with?"""
 
 def _generate_deep_dive_intro(client, concept, materials_context):
     """Generate introduction for deep dive strategy."""
-    system_prompt = f"""You are a knowledgeable teacher beginning a comprehensive lesson on {concept}.
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    system_prompt = f"""You are a knowledgeable teacher beginning a comprehensive lesson on {concept}.{ti_block}
 
 Teaching approach:
 - Start with fundamental concepts and clear definitions
@@ -299,13 +415,15 @@ What particular aspect of {concept} would you like to focus on first?"""
 
 def _generate_question_mode_intro(concept, materials_context):
     """Generate introduction for question-driven learning."""
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_sentence = f"Teacher guidance to follow: {teacher_instructions}\n\n" if teacher_instructions else ""
     materials_note = ""
     if materials_context and materials_context != "No additional materials provided.":
         materials_note = "I see you've provided learning materials - I'll incorporate them into our discussion as appropriate. "
     
     return f"""Welcome to our question-driven learning session on **{concept}**.
 
-{materials_note}This approach allows you to guide our discussion based on your curiosity and learning needs. Please feel free to ask any questions, from basic concepts to advanced applications.
+{ti_sentence}{materials_note}This approach allows you to guide our discussion based on your curiosity and learning needs. Please feel free to ask any questions, from basic concepts to advanced applications.
 
 What would you like to know about {concept}?
 
@@ -340,6 +458,7 @@ What would you like to learn about {concept} first, or shall I begin with the fo
 def _render_learning_interface(client, concept, logger):
     """Render the left column learning interface."""
     st.markdown(f"### 💬 Learning Session: {concept}")
+    subject = st.session_state.get('current_subject', 'General')
     
     # Display chat history
     for i, message in enumerate(st.session_state.learning_messages):
@@ -358,6 +477,22 @@ def _render_learning_interface(client, concept, logger):
             st.markdown(prompt)
         
         logger.info(f"Student input: {prompt[:100]}...")
+
+        # Track time spent since last turn for the current focus subtopic
+        try:
+            if st.session_state.get('authenticated') and st.session_state.get('username'):
+                subject_local = st.session_state.get('current_subject', 'General')
+                if 'last_turn_time' in st.session_state:
+                    delta_min = max(0.0, (datetime.now() - st.session_state.last_turn_time).total_seconds() / 60.0)
+                else:
+                    delta_min = 0.5
+                st.session_state.last_turn_time = datetime.now()
+                focus_sub = st.session_state.get('current_focus_subtopic')
+                if focus_sub:
+                    db = UserDatabase()
+                    db.upsert_subtopic_progress(st.session_state.username, subject_local, concept, focus_sub, add_time_minutes=delta_min, add_interactions=1)
+        except Exception:
+            pass
         
         # Use new component systems
         topic_system = st.session_state.get('topic_adherence_system')
@@ -426,25 +561,59 @@ def _render_learning_interface(client, concept, logger):
                             day_of_week=datetime.now().weekday()
                         )
                         
-                        # Make decision using the teaching category
+                    # Make decision using the teaching category (ensure category exists)
+                    try:
+                        logger.info("Starting decision making process...")
+                        if DecisionCategory.TEACHER_AI_DECISION not in decision_engine.algorithms:
+                            logger.warning("TEACHER_AI_DECISION not in algorithms, resetting")
+                            decision_engine.reset()
+                        
+                        logger.info("Making decision with decision engine...")
                         arm_index, decision_name, cost = decision_engine.make_decision(
                             DecisionCategory.TEACHER_AI_DECISION,  # Use this category for teaching decisions
                             context_vector
+                        )
+                        logger.info(f"Decision made: Arm {arm_index}, Name: {decision_name}, Cost: ${cost:.3f}")
+                        
+                        # Generate decision reasoning
+                        decision_reasoning = decision_engine.generate_decision_reasoning(
+                            DecisionCategory.TEACHER_AI_DECISION, context_vector, arm_index, decision_name, cost
                         )
                         
                         # Generate response based on decision
                         if arm_index == 0:
                             response_content = _generate_direct_teaching_response(client, concept, prompt)
+                            chosen_method = "Direct Teaching"
                         else:
                             response_content = _generate_indirect_teaching_response(client, concept, prompt)
+                            chosen_method = "Indirect Teaching"
                         
                         # Store decision for reward feedback later
                         st.session_state._last_learning_decision = {
                             "arm_index": arm_index,
                             "decision_name": decision_name,
-                            "cost": cost
+                            "cost": cost,
+                            "reasoning": decision_reasoning,
+                            "context_vector": context_vector.to_dict()
                         }
-                    else:
+                        
+                        # Debug logging
+                        logger.info(f"Decision made: Arm {arm_index}, Method: {chosen_method}, Cost: ${cost:.3f}")
+                        logger.info(f"Decision reasoning: {decision_reasoning}")
+
+                        # Append to in-session decision history
+                        if 'learning_decisions' not in st.session_state:
+                            st.session_state.learning_decisions = []
+                        st.session_state.learning_decisions.append({
+                            "timestamp": datetime.now(),
+                            "arm_index": arm_index,
+                            "method": chosen_method,
+                            "decision_name": decision_name,
+                            "cost": cost
+                        })
+                        
+                    except Exception as e:
+                        logger.error(f"Error in decision making: {e}")
                         # Fallback response
                         response_content = _generate_direct_teaching_response(client, concept, prompt)
                 
@@ -457,7 +626,166 @@ def _render_learning_interface(client, concept, logger):
         
         st.session_state.learning_messages.append({"role": "assistant", "content": response_content})
         logger.info("Teaching response generated and added to conversation")
+
+        # Persist policy event for warm start across sessions
+        try:
+            if st.session_state.get('authenticated') and st.session_state.get('username') and st.session_state.get('_last_learning_decision'):
+                last = st.session_state._last_learning_decision
+                # Basic proxy metrics
+                learning_score = 70.0  # could later use assessment feedback
+                time_spent = 1.0
+                context_fields = {
+                    'gpa': 3.0,
+                    'past_grades_subject': 75.0,
+                    'past_grades_category': 75.0,
+                    'consecutive_days_study': 1,
+                    'total_study_time': 1.0,
+                    'preferred_learning_style': 'mixed',
+                    'attention_span': 30,
+                    'previous_success_rate': 0.75,
+                    'motivation_level': 7,
+                    'time_of_day': datetime.now().hour,
+                    'day_of_week': datetime.now().weekday()
+                }
+                
+                # Prepare conversation context for analysis
+                conversation_context = {
+                    'session_id': st.session_state.get('conversation_id', 'unknown'),
+                    'message_count': len(st.session_state.learning_messages),
+                    'conversation_history': st.session_state.learning_messages[-5:] if st.session_state.learning_messages else [],
+                    'current_focus_subtopic': st.session_state.get('current_focus_subtopic', ''),
+                    'strategy_used': st.session_state.get('learning_strategy', 'unknown')
+                }
+                
+                db = UserDatabase()
+                db.save_policy_event(
+                    username=st.session_state.username,
+                    subject=subject,
+                    topic=concept,
+                    category=DecisionCategory.TEACHER_AI_DECISION.value,
+                    arm_index=int(last['arm_index']),
+                    decision_name=str(last.get('decision_name') or ''),
+                    cost=float(last.get('cost') or 0.01),
+                    learning_score=learning_score,
+                    time_spent=time_spent,
+                    reward=None,
+                    context_fields=context_fields,
+                    conversation_context=conversation_context,
+                    decision_reasoning=last.get('reasoning', '')
+                )
+                
+                # Save conversation context for detailed analysis
+                db.save_conversation_context(
+                    username=st.session_state.username,
+                    subject=subject,
+                    topic=concept,
+                    session_id=st.session_state.get('conversation_id', 'unknown'),
+                    message_index=len(st.session_state.learning_messages),
+                    student_input=prompt,
+                    ai_response=response_content,
+                    context_vector=last.get('context_vector', {}),
+                    decision_metadata=last
+                )
+                
+                # Save algorithm state for complete persistence
+                decision_engine.save_algorithm_state_to_db(
+                    db, st.session_state.username, subject, concept, DecisionCategory.TEACHER_AI_DECISION
+                )
+                # Update subtopic progress heuristically by scanning response for subtopic mentions
+                try:
+                    from pages.learning_system import get_subtopics_for_concept
+                except Exception:
+                    get_subtopics_for_concept = None
+                if get_subtopics_for_concept:
+                    subtopics_text = get_subtopics_for_concept(client, concept, grade_level=10) or ""
+                    # Extract subtopics from the numbered list
+                    subtopics = []
+                    for line in (subtopics_text.splitlines() if isinstance(subtopics_text, str) else []):
+                        line = line.strip()
+                        if line and (line[0].isdigit() and '.' in line):
+                            subtopics.append(line.split('.', 1)[1].strip())
+                    # Increment interactions and time for any subtopic keyword found in prompt/response
+                    text_blob = f"{prompt}\n{response_content}".lower()
+                    for sub in subtopics[:10]:
+                        if sub and any(tok in text_blob for tok in sub.lower().split()[:2]):
+                            db.upsert_subtopic_progress(
+                                username=st.session_state.username,
+                                subject=subject,
+                                topic=concept,
+                                subtopic=sub,
+                                add_time_minutes=1.0,
+                                add_interactions=1,
+                                knowledge_score=None
+                            )
+        except Exception:
+            # Non-fatal
+            pass
         st.rerun()
+
+
+def _display_learning_continuity_info(client, concept, logger):
+    """Display information about learning continuity across sessions."""
+    try:
+        subject = st.session_state.get('current_subject', 'General')
+        if st.session_state.get('authenticated') and st.session_state.get('username'):
+            db = UserDatabase()
+            
+            # Load algorithm state info
+            algorithm_state = db.load_algorithm_state(
+                st.session_state.username, subject, concept, DecisionCategory.TEACHER_AI_DECISION.value
+            )
+            
+            # Load recent policy events
+            recent_events = db.load_policy_events(
+                st.session_state.username, subject, concept, 
+                DecisionCategory.TEACHER_AI_DECISION.value, limit=10
+            )
+            
+            # Load conversation context
+            contexts = db.load_conversation_context(
+                st.session_state.username, subject, concept, limit=5
+            )
+            
+            with st.expander("🔄 Learning Continuity", expanded=False):
+                st.markdown("**Persistent Learning Policy**")
+                
+                if algorithm_state:
+                    st.success(f"✅ Algorithm state loaded: {algorithm_state['algorithm_type']}")
+                    st.caption(f"Arm count: {algorithm_state['arm_count']} | Feature dimension: {algorithm_state['feature_dimension']}")
+                else:
+                    st.info("🆕 Starting fresh learning policy for this topic")
+                
+                if recent_events:
+                    st.markdown(f"**Recent Learning History: {len(recent_events)} events**")
+                    # Show recent decisions
+                    for evt in recent_events[-3:]:
+                        method = "Direct Teaching" if evt['arm_index'] == 0 else "Indirect Teaching"
+                        st.caption(f"• {method} | ${evt.get('cost', 0):.3f} | {evt.get('created_at', '')[:10]}")
+                else:
+                    st.caption("No previous learning history for this topic")
+                
+                if contexts:
+                    st.markdown(f"**Conversation Context: {len(contexts)} messages tracked**")
+                    st.caption("Full conversation history maintained for context-aware decisions")
+                else:
+                    st.caption("No conversation context available")
+                
+                # Show decision engine status
+                decision_engine = st.session_state.get('learning_decision_engine')
+                if decision_engine:
+                    try:
+                        stats = decision_engine.get_arm_statistics(DecisionCategory.TEACHER_AI_DECISION)
+                        if stats and stats.get('total_pulls', 0) > 0:
+                            st.markdown("**Current Learning Progress:**")
+                            st.caption(f"Total decisions: {stats['total_pulls']}")
+                            arm_pulls = stats.get('arm_pulls', [0, 0])
+                            avg_rewards = stats.get('avg_rewards', [0.0, 0.0])
+                            st.caption(f"Direct Teaching: {arm_pulls[0]} uses, avg reward: {avg_rewards[0]:.3f}")
+                            st.caption(f"Indirect Teaching: {arm_pulls[1]} uses, avg reward: {avg_rewards[1]:.3f}")
+                    except Exception:
+                        pass
+    except Exception as e:
+        logger.error(f"Error displaying learning continuity info: {e}")
 
 
 def _render_teaching_panel(client, concept, logger):
@@ -465,6 +793,9 @@ def _render_teaching_panel(client, concept, logger):
     # Create a scrollable container for the teaching analysis
     with st.container(height=600):
         st.markdown("### 🎓 Teaching Analysis")
+        
+        # Display learning continuity information
+        _display_learning_continuity_info(client, concept, logger)
         
         # Get systems from session state
         decision_engine = st.session_state.get('learning_decision_engine')
@@ -474,6 +805,8 @@ def _render_teaching_panel(client, concept, logger):
         if decision_engine:
             # Get the last decision from session state
             last_decision = st.session_state.get('_last_learning_decision')
+            logger.info(f"Teaching panel - Decision engine exists: {decision_engine is not None}")
+            logger.info(f"Teaching panel - Last decision: {last_decision}")
             if last_decision:
                 with st.container():
                     st.markdown("#### 🧠 Latest Teaching Decision")
@@ -487,27 +820,113 @@ def _render_teaching_panel(client, concept, logger):
                     
                     st.markdown("**Cost:**")
                     st.markdown(f"💰 ${last_decision['cost']:.3f}")
+                    
+                    # Show decision reasoning
+                    if 'reasoning' in last_decision:
+                        st.markdown("**Decision Reasoning:**")
+                        st.info(last_decision['reasoning'])
+                    
+                    # Show context vector analysis
+                    if 'context_vector' in last_decision:
+                        st.markdown("**Student Context:**")
+                        context = last_decision['context_vector']
+                        context_display = []
+                        for key, value in context.items():
+                            if isinstance(value, float):
+                                context_display.append(f"{key}: {value:.2f}")
+                            else:
+                                context_display.append(f"{key}: {value}")
+                        st.caption(" | ".join(context_display))
+                    
+                    # Show algorithm statistics
+                    try:
+                        stats = decision_engine.get_arm_statistics(DecisionCategory.TEACHER_AI_DECISION)
+                        if stats:
+                            st.markdown("**Algorithm Statistics:**")
+                            st.caption(f"Total pulls: {stats.get('total_pulls', 0)}")
+                            arm_pulls = stats.get('arm_pulls', [0, 0])
+                            avg_rewards = stats.get('avg_rewards', [0.0, 0.0])
+                            st.caption(f"Direct Teaching: {arm_pulls[0]} pulls, avg reward: {avg_rewards[0]:.3f}")
+                            st.caption(f"Indirect Teaching: {arm_pulls[1]} pulls, avg reward: {avg_rewards[1]:.3f}")
+                    except Exception:
+                        pass
             else:
                 st.info("No recent teaching decisions available")
         
-        # Show decision engine analytics (simplified for main decision engine)
-        if decision_engine:
-            st.markdown("#### 🎯 Decision Engine")
+        # Conversation Context Analysis
+        with st.container():
+            st.markdown("#### 💬 Conversation Context")
             try:
-                # Try to get statistics from the main decision engine
-                stats = decision_engine.get_statistics(DecisionCategory.TEACHER_AI_DECISION)
-                if stats:
-                    col1, col2, col3 = st.columns(3)
-                    with col1:
-                        st.metric("Total Decisions", stats.get('total_pulls', 0))
-                    with col2:
-                        st.metric("AI Model Usage", stats.get('arm_pulls', [0, 0])[0] if 'arm_pulls' in stats else 0)
-                    with col3:
-                        st.metric("Teacher Usage", stats.get('arm_pulls', [0, 0])[1] if 'arm_pulls' in stats else 0)
-                else:
-                    st.info("Decision engine statistics not available")
+                subject_local = st.session_state.get('current_subject', 'General')
+                if st.session_state.get('authenticated') and st.session_state.get('username'):
+                    db = UserDatabase()
+                    # Load recent conversation context
+                    contexts = db.load_conversation_context(
+                        username=st.session_state.username,
+                        subject=subject_local,
+                        topic=concept,
+                        session_id=st.session_state.get('conversation_id', 'unknown'),
+                        limit=10
+                    )
+                    
+                    if contexts:
+                        st.caption(f"Recent conversation context ({len(contexts)} messages)")
+                        for ctx in contexts[-3:]:  # Show last 3 messages
+                            with st.expander(f"Message {ctx['message_index']}", expanded=False):
+                                st.markdown(f"**Student:** {ctx['student_input'][:100]}...")
+                                st.markdown(f"**AI Response:** {ctx['ai_response'][:100]}...")
+                                if ctx['decision_metadata']:
+                                    decision = ctx['decision_metadata']
+                                    st.caption(f"Decision: {decision.get('decision_name', 'Unknown')} | Cost: ${decision.get('cost', 0):.3f}")
+                    else:
+                        st.caption("No conversation context available")
             except Exception as e:
-                st.info("Decision engine analytics not available")
+                st.caption(f"Error loading conversation context: {e}")
+        
+        # Decision history timeline
+        with st.container():
+            st.markdown("#### 🗂️ Learning Policy")
+            st.caption("Contextual bandit with 2 arms: Direct Teaching vs Indirect Teaching")
+            import pandas as pd
+            rows = []
+            # Past decisions from DB
+            try:
+                subject_local = st.session_state.get('current_subject', 'General')
+                if st.session_state.get('authenticated') and st.session_state.get('username'):
+                    db = UserDatabase()
+                    past = db.load_policy_events(
+                        username=st.session_state.username,
+                        subject=subject_local,
+                        topic=concept,
+                        category=DecisionCategory.TEACHER_AI_DECISION.value,
+                        limit=50
+                    )
+                    for evt in past:
+                        rows.append({
+                            "Time": str(evt.get('created_at', '')),
+                            "Arm": evt.get('arm_index', 0),
+                            "Action": "Direct Teaching" if int(evt.get('arm_index', 0)) == 0 else "Indirect Teaching",
+                            "Decision": evt.get('decision_name', ''),
+                            "Cost": f"${float(evt.get('cost', 0.0)):.3f}",
+                            "Source": "History"
+                        })
+            except Exception:
+                pass
+            # Session decisions
+            for item in list(st.session_state.get('learning_decisions', []))[-20:][::-1]:
+                when = item.get("timestamp")
+                rows.append({
+                    "Time": when.strftime("%H:%M:%S") if when else "",
+                    "Arm": item.get("arm_index", 0),
+                    "Action": item.get("method", ""),
+                    "Decision": item.get("decision_name", ""),
+                    "Cost": f"${item.get('cost', 0.0):.3f}",
+                    "Source": "This Session"
+                })
+            if rows:
+                st.table(pd.DataFrame(rows, columns=["Time","Arm","Action","Decision","Cost","Source"]))
+            else:
+                st.caption("No decisions taken yet.")
         
         # Show topic adherence using new system
         if topic_system:
@@ -519,6 +938,23 @@ def _render_teaching_panel(client, concept, logger):
         else:
             st.info("Topic adherence system not available")
 
+        # Teacher instructions control (applies immediately)
+        st.markdown("---")
+        st.markdown("#### 🧑‍🏫 Teacher Instructions for Agent")
+        current_instructions = st.session_state.get('teacher_instructions', '')
+        new_instructions = st.text_area(
+            "Enter guidance that the agent must follow (style, constraints, dos/don'ts):",
+            value=current_instructions,
+            height=120,
+            key="teacher_instructions_input"
+        )
+        apply_col1, apply_col2 = st.columns([1,3])
+        with apply_col1:
+            if st.button("Apply", key="apply_teacher_instructions"):
+                st.session_state.teacher_instructions = new_instructions.strip()
+                st.success("Instructions applied to the agent.")
+                st.rerun()
+
 
 # These functions are no longer needed since we're using the main decision engine
 
@@ -528,7 +964,9 @@ def _render_teaching_panel(client, concept, logger):
 
 def _generate_direct_teaching_response(client, concept, student_input):
     """Generate direct teaching response (lectures, storytelling, discussions)."""
-    system_prompt = f"""You are a knowledgeable teacher providing direct instruction about {concept}.
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    system_prompt = f"""You are a knowledgeable teacher providing direct instruction about {concept}.{ti_block}
 
 Use direct teaching methods:
 - Give clear explanations and lectures about {concept} ONLY
@@ -557,7 +995,9 @@ IMPORTANT: Keep your response to exactly 100-120 words. End with a complete sent
 
 def _generate_indirect_teaching_response(client, concept, student_input):
     """Generate indirect teaching response (step-by-step problem solving, student-led)."""
-    system_prompt = f"""You are a teacher using guided discovery for {concept}.
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    system_prompt = f"""You are a teacher using guided discovery for {concept}.{ti_block}
 
 Use indirect teaching methods:
 - Guide students through step-by-step problem solving for {concept}

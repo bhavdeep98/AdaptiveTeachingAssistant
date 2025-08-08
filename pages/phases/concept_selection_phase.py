@@ -55,6 +55,8 @@ def execute_concept_selection_phase() -> Optional[str]:
             
             if selected_concept:
                 st.session_state.concept_materials['selected_concept'] = selected_concept
+                # Track current subject for persistence across phases
+                st.session_state.current_subject = selected_category
                 st.success(f"✅ Selected: {selected_concept}")
                 logger.info(f"User selected concept: {selected_concept}")
         
@@ -71,6 +73,9 @@ def execute_concept_selection_phase() -> Optional[str]:
             if st.button("🚀 Start Learning Session", type="primary"):
                 # Set the current concept
                 st.session_state.current_concept = st.session_state.concept_materials['selected_concept']
+                # Ensure current subject is set
+                if 'current_subject' not in st.session_state and selected_category:
+                    st.session_state.current_subject = selected_category
                 
                 logger.info(f"User clicked 'Start Learning Session' - transitioning to learning phase with concept: {st.session_state.current_concept}")
                 return 'LEARNING_PHASE'

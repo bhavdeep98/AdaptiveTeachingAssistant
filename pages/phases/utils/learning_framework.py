@@ -192,7 +192,10 @@ Answer:"""
         """Generate response to redirect student back to the main topic."""
         min_words, max_words = word_limit
         
-        system_prompt = f"""You are a teacher redirecting a student back to the main topic: {self.concept}.
+        teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+        ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+        
+        system_prompt = f"""You are a teacher redirecting a student back to the main topic: {self.concept}.{ti_block}
 
 The student has gone off-topic. Politely redirect them back to {self.concept} while:
 - Acknowledging their input briefly
@@ -238,8 +241,11 @@ Student's off-topic input: {student_input}"""
         """
         min_words, max_words = word_limit
         
-        # Add word constraint to system prompt
-        constrained_prompt = f"""{system_prompt}
+        teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+        ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+        
+        # Add word constraint and teacher instructions to system prompt
+        constrained_prompt = f"""{system_prompt}{ti_block}
 
 IMPORTANT: Keep your response to exactly {min_words}-{max_words} words. End with a complete sentence. Stay within this limit to avoid being cut off."""
         

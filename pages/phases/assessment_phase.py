@@ -319,24 +319,25 @@ def _render_moderator_panel(client, concept, logger):
         decision_engine = st.session_state.get('assessment_decision_engine')
         topic_system = st.session_state.get('assessment_topic_system')
         
-        # Show decision engine analytics (simplified for main decision engine)
-        if decision_engine:
-            st.markdown("#### 🎯 Assessment Decision Engine")
-            try:
-                # Try to get statistics from the main decision engine
-                stats = decision_engine.get_statistics(DecisionCategory.TEACHER_AI_DECISION)
-                if stats:
-                    col1, col2, col3 = st.columns(3)
-                    with col1:
-                        st.metric("Total Decisions", stats.get('total_pulls', 0))
-                    with col2:
-                        st.metric("AI Model Usage", stats.get('arm_pulls', [0, 0])[0] if 'arm_pulls' in stats else 0)
-                    with col3:
-                        st.metric("Teacher Usage", stats.get('arm_pulls', [0, 0])[1] if 'arm_pulls' in stats else 0)
-                else:
-                    st.info("Decision engine statistics not available")
-            except Exception as e:
-                st.info("Decision engine analytics not available")
+        # Policy definition and decisions table for assessment
+        st.markdown("#### 🗂️ Assessment Policies")
+        st.caption("Each policy is a contextual bandit with 2 arms. Primary policy here: Continue vs Scaffolding vs Challenge (mapped to 2-arm decisions per turn)")
+        # Build decisions-so-far table
+        if 'assessment_decisions' in st.session_state and st.session_state.assessment_decisions:
+            import pandas as pd
+            rows = []
+            for d in list(st.session_state.assessment_decisions)[-20:][::-1]:
+                when = d.get('timestamp')
+                rows.append({
+                    "Time": when.strftime("%H:%M:%S") if when else "",
+                    "Arm": d.get('arm_index', 0),
+                    "Action": d.get('action', ''),
+                    "Decision": d.get('decision_name', ''),
+                    "Cost": f"${d.get('cost', 0.0):.3f}"
+                })
+            st.table(pd.DataFrame(rows))
+        else:
+            st.caption("No decisions taken yet.")
         
         # Show topic adherence using new system
         if topic_system:
@@ -486,7 +487,12 @@ def _handle_student_input(client, concept, prompt, logger):
                 day_of_week=datetime.now().weekday()
             )
             
-            # Make decision using the assessment category
+            # Make decision using the assessment category (ensure category exists)
+            try:
+                if DecisionCategory.TEACHER_AI_DECISION not in decision_engine.algorithms:
+                    decision_engine.reset()
+            except Exception:
+                pass
             arm_index, decision_name, cost = decision_engine.make_decision(
                 DecisionCategory.TEACHER_AI_DECISION,  # Use this category for assessment decisions
                 context_vector
@@ -539,11 +545,22 @@ def _handle_student_input(client, concept, prompt, logger):
             # Challenge student with deeper questions
             challenge = _generate_deeper_challenge(client, concept, prompt)
             _add_agent_response(challenge, current_turn, is_challenge=True)
-            
+        
         elif moderator_decision["action"] == "Topic Redirect":
             # Topic redirect response was already added to conversation above
             # No additional agent response needed
             pass
+        
+        # Record decision history for UI table
+        if 'assessment_decisions' not in st.session_state:
+            st.session_state.assessment_decisions = []
+        st.session_state.assessment_decisions.append({
+            "timestamp": datetime.now(),
+            "arm_index": 0 if moderator_decision["action"] == "Continue Assessment" else 1,
+            "action": moderator_decision["action"],
+            "decision_name": st.session_state.get('_last_assessment_decision', {}).get('decision_name', ''),
+            "cost": st.session_state.get('_last_assessment_decision', {}).get('cost', 0.0)
+        })
     else:
         # Assessment complete - don't add agent response
         logger.info("Assessment complete - no agent response needed")
@@ -563,8 +580,11 @@ def _get_learning_context():
 
 def _generate_assessment_challenge(client, concept, learning_context):
     """Generate an AI-powered initial assessment challenge."""
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    
     try:
-        system_prompt = f"""You are an expert teacher assessing a student's understanding of {concept}.
+        system_prompt = f"""You are an expert teacher assessing a student's understanding of {concept}.{ti_block}
 
 Your goal is to present a thoughtful question or challenging perspective that will reveal how well the student truly understands this concept.
 
@@ -758,7 +778,9 @@ def _assess_response_quality(student_input):
 
 def _generate_assessment_response(client, concept, student_input):
     """Generate agent response for continuing the assessment."""
-    system_prompt = f"""You are an expert teacher assessing a student's understanding of {concept}. Your role:
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    system_prompt = f"""You are an expert teacher assessing a student's understanding of {concept}.{ti_block} Your role:
 - Ask follow-up questions based on their response about {concept} ONLY
 - Present different scenarios or perspectives to test their understanding of {concept}
 - Probe for deeper reasoning and evidence related to {concept}
@@ -788,7 +810,9 @@ Generate a thoughtful follow-up that continues assessing their understanding of 
 
 def _generate_scaffolding(client, concept, student_input):
     """Generate scaffolding information to help the student."""
-    system_prompt = f"""You are a helpful teacher providing scaffolding for a student struggling with {concept}.
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    system_prompt = f"""You are a helpful teacher providing scaffolding for a student struggling with {concept}.{ti_block}
 
 Provide a brief, supportive explanation or framework that helps them build their argument about {concept}. Include:
 - A key concept or definition related to {concept}
@@ -816,7 +840,9 @@ Student's response that needs support: {student_input}"""
 
 def _generate_deeper_challenge(client, concept, student_input):
     """Generate a deeper challenge to push student thinking."""
-    system_prompt = f"""You are an expert teacher pushing a student to think more rigorously about {concept}.
+    teacher_instructions = st.session_state.get('teacher_instructions', '').strip()
+    ti_block = f"\n\n<teacher_instructions>\n{teacher_instructions}\n</teacher_instructions>\n" if teacher_instructions else ""
+    system_prompt = f"""You are an expert teacher pushing a student to think more rigorously about {concept}.{ti_block}
 
 The student gave a reasonable response about {concept}, but you want to challenge them to go deeper. Ask a probing question that:
 - Requests evidence or examples related to {concept}

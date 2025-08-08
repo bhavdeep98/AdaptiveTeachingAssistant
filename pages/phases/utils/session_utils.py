@@ -49,6 +49,78 @@ def initialize_session_variables():
     if 'conversation_id' not in st.session_state:
         concept = st.session_state.get('current_concept', 'unknown')
         st.session_state.conversation_id = f"{concept}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    
+    # Initialize decision engines with persistence
+    if 'learning_decision_engine' not in st.session_state:
+        try:
+            from decision_engine import DecisionEngine, DecisionCategory
+            embed_model = st.session_state.get('embed_model')
+            if embed_model:
+                st.session_state.learning_decision_engine = DecisionEngine(
+                    embedding_model=embed_model,
+                    context_dim=11,
+                    algorithm_type="LinUCB"
+                )
+                # Load persisted state if user is authenticated
+                if st.session_state.get('authenticated') and st.session_state.get('username'):
+                    try:
+                        from shared_database import UserDatabase
+                        db = UserDatabase()
+                        subject = st.session_state.get('current_subject', 'General')
+                        concept = st.session_state.get('current_concept', '')
+                        if concept:
+                            st.session_state.learning_engine_loaded = st.session_state.learning_decision_engine.load_algorithm_state_from_db(
+                                db, st.session_state.username, subject, concept, DecisionCategory.TEACHER_AI_DECISION
+                            )
+                    except Exception as e:
+                        st.warning(f"Could not load persisted decision engine state: {e}")
+            else:
+                st.session_state.learning_decision_engine = None
+        except Exception as e:
+            st.warning(f"Could not initialize decision engine: {e}")
+            st.session_state.learning_decision_engine = None
+    
+    # Assessment decision engine
+    if 'assessment_decision_engine' not in st.session_state:
+        try:
+            from decision_engine import DecisionEngine, DecisionCategory
+            embed_model = st.session_state.get('embed_model')
+            if embed_model:
+                st.session_state.assessment_decision_engine = DecisionEngine(
+                    embedding_model=embed_model,
+                    context_dim=11,
+                    algorithm_type="LinUCB"
+                )
+                # Load persisted state if user is authenticated
+                if st.session_state.get('authenticated') and st.session_state.get('username'):
+                    try:
+                        from shared_database import UserDatabase
+                        db = UserDatabase()
+                        subject = st.session_state.get('current_subject', 'General')
+                        concept = st.session_state.get('current_concept', '')
+                        if concept:
+                            st.session_state.assessment_engine_loaded = st.session_state.assessment_decision_engine.load_algorithm_state_from_db(
+                                db, st.session_state.username, subject, concept, DecisionCategory.ASSESSMENT_TYPE
+                            )
+                    except Exception as e:
+                        st.warning(f"Could not load persisted assessment engine state: {e}")
+            else:
+                st.session_state.assessment_decision_engine = None
+        except Exception as e:
+            st.warning(f"Could not initialize assessment decision engine: {e}")
+            st.session_state.assessment_decision_engine = None
+    
+    # Learning decisions history
+    if 'learning_decisions' not in st.session_state:
+        st.session_state.learning_decisions = []
+    
+    # Learning strategy tracking
+    if 'learning_strategy' not in st.session_state:
+        st.session_state.learning_strategy = 'unknown'
+    
+    # Current focus subtopic tracking
+    if 'current_focus_subtopic' not in st.session_state:
+        st.session_state.current_focus_subtopic = ''
 
 
 def reset_learning_session():
