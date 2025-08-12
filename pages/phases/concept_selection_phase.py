@@ -68,8 +68,53 @@ def execute_concept_selection_phase() -> Optional[str]:
         #     if uploaded_files:
         #         st.session_state.concept_materials['uploaded_files'] = uploaded_files
         
-        # Start learning button
+        # Learning session configuration
         if st.session_state.concept_materials['selected_concept']:
+            st.markdown("### ⚙️ Learning Session Configuration")
+            
+            col1, col2 = st.columns(2)
+            with col1:
+                # Time budget selection
+                time_budget = st.selectbox(
+                    "How much time do you have for this session?",
+                    options=[15, 25, 45, 60, 90],
+                    index=1,  # Default to 25 minutes
+                    help="Choose a time budget that fits your schedule"
+                )
+                
+                # Learning style preference
+                learning_style = st.selectbox(
+                    "What's your preferred learning approach?",
+                    options=["Guided (step-by-step)", "Exploratory (ask questions)", "Mixed (both approaches)"],
+                    index=2,
+                    help="This helps the AI adapt its teaching style"
+                )
+            
+            with col2:
+                # Difficulty level
+                difficulty = st.selectbox(
+                    "What's your current level with this topic?",
+                    options=["Beginner", "Intermediate", "Advanced"],
+                    index=0,
+                    help="This helps tailor the content to your experience"
+                )
+                
+                # Focus area
+                focus_area = st.text_area(
+                    "Any specific aspect you want to focus on? (optional)",
+                    placeholder="e.g., practical applications, theoretical foundations, problem-solving...",
+                    height=80
+                )
+            
+            # Store configuration in session state
+            st.session_state.learning_config = {
+                'time_budget': time_budget,
+                'learning_style': learning_style,
+                'difficulty': difficulty,
+                'focus_area': focus_area
+            }
+            
+            # Start learning button
             if st.button("🚀 Start Learning Session", type="primary"):
                 # Set the current concept
                 st.session_state.current_concept = st.session_state.concept_materials['selected_concept']

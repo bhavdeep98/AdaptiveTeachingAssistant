@@ -449,7 +449,7 @@ if 'app_state' not in st.session_state:
 # Import phase modules
 from pages.phases.welcome_phase import execute_welcome_phase
 from pages.phases.concept_selection_phase import execute_concept_selection_phase
-from pages.phases.learning_phase import execute_learning_phase
+from pages.phases.learning_phase_2_0 import execute_learning_phase
 from pages.phases.assessment_phase import execute_assessment_phase
 from pages.phases.final_report_phase import execute_final_report_phase
 
