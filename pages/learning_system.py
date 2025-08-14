@@ -418,9 +418,17 @@ with st.sidebar:
     # Store client in session state for phase modules
     st.session_state.openai_client = client
     
-    # TTS Settings
+    # TTS Settings - Enable by default
     st.divider()
-    render_tts_settings()
+    # Set TTS defaults enabled
+    if 'tts_enabled' not in st.session_state:
+        st.session_state.tts_enabled = True
+    if 'show_voice_options' not in st.session_state:
+        st.session_state.show_voice_options = True
+    if 'tts_voice' not in st.session_state:
+        st.session_state.tts_voice = 'alloy'
+    if 'tts_auto_generate' not in st.session_state:
+        st.session_state.tts_auto_generate = False
 
 
 # --- Initialize Session State ---
@@ -447,31 +455,26 @@ if 'app_state' not in st.session_state:
 # --- Main App Logic ---
 
 # Import phase modules
-from pages.phases.welcome_phase import execute_welcome_phase
-from pages.phases.concept_selection_phase import execute_concept_selection_phase
-from pages.phases.learning_phase_2_0 import execute_learning_phase
+# from pages.phases.welcome_phase import execute_welcome_phase
+# from pages.phases.concept_selection_phase import execute_concept_selection_phase
+from pages.phases.learning_phase_3_0 import execute_learning_phase_3_0
 from pages.phases.assessment_phase import execute_assessment_phase
 from pages.phases.final_report_phase import execute_final_report_phase
 
 # Import shared utilities
 from pages.phases.utils.ai_functions import add_token_usage
 
+# Skip welcome phase and go directly to learning phase
 if st.session_state.app_state == 'WELCOME':
-    next_state = execute_welcome_phase()
-    if next_state:
-        st.session_state.app_state = next_state
-        st.rerun()
-
-elif st.session_state.app_state == 'CONCEPT_SELECTION':
-    next_state = execute_concept_selection_phase()
-    if next_state:
-        st.session_state.app_state = next_state
-        st.rerun()
-    
-
+    st.session_state.app_state = 'LEARNING_PHASE'
+    st.rerun()
 
 elif st.session_state.app_state == 'LEARNING_PHASE':
-    next_state = execute_learning_phase()
+    # Set predefined topic for CS learning
+    if 'current_concept' not in st.session_state or not st.session_state.current_concept:
+        st.session_state.current_concept = "Graph Algorithms"
+    
+    next_state = execute_learning_phase_3_0()
     if next_state:
         st.session_state.app_state = next_state
         st.rerun()

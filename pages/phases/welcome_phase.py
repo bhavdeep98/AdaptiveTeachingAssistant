@@ -19,9 +19,9 @@ def execute_welcome_phase():
         This application is an intelligent tutoring system designed to optimize your learning experience. It features a smart decision engine that chooses the best way to teach you a concept—either by using a powerful AI agent or by requesting help from a human teacher. It then tests your knowledge, identifies gaps in your understanding, and provides a personalized feedback loop to help you master any topic.
         """)
         
-        if st.button("▶️ Try Me!", type="primary"):
-            logger.info("User clicked 'Try Me!' button - transitioning to concept selection")
-            return 'CONCEPT_SELECTION'
+        if st.button("▶️ Start Learning!", type="primary"):
+            logger.info("User clicked 'Start Learning' button - transitioning to learning phase")
+            return 'LEARNING_PHASE'
         
         logger.info("Welcome phase completed - waiting for user action")
         return None
