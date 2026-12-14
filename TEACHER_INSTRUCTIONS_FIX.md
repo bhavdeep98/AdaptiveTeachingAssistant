@@ -64,3 +64,4 @@ system_prompt = f"""You are a teacher...{ti_block}
 - "Use analogies and metaphors to explain complex concepts"
 - "Ask follow-up questions to check understanding"
 - "Keep explanations concise and to the point"
+

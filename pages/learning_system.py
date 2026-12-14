@@ -391,11 +391,10 @@ def _initialize_openai_client():
 
 
 # --- Authentication Check ---
-if 'authenticated' not in st.session_state or not st.session_state.authenticated:
-    st.warning("Please login to access the learning system.")
-    if st.button("Go to Login"):
-        st.switch_page("pages/login_dashboard.py")
-    st.stop()
+# Temporarily bypass authentication for testing
+if 'authenticated' not in st.session_state:
+    st.session_state.authenticated = True
+    st.session_state.username = "Test User"
 
 # --- Streamlit UI ---
 
@@ -409,7 +408,7 @@ with st.sidebar:
     if st.session_state.authenticated and st.session_state.username:
         st.markdown(f"**Welcome, {st.session_state.username}!**")
         if st.button("📊 Dashboard"):
-            st.switch_page("pages/login_dashboard.py")
+            st.switch_page("login_dashboard.py")
         st.divider()
     
     # Initialize OpenAI client securely
@@ -417,6 +416,42 @@ with st.sidebar:
     
     # Store client in session state for phase modules
     st.session_state.openai_client = client
+    
+    # Phase Selection
+    st.divider()
+    st.subheader("🎯 Learning Phase Selection")
+    
+    # Initialize selected learning phase
+    if 'selected_learning_phase' not in st.session_state:
+        st.session_state.selected_learning_phase = 'learning_phase_2_0'
+    
+    learning_phase_options = {
+        'learning_phase': 'Original Learning Phase',
+        'learning_phase_2_0': 'Learning Phase 2.0 (Enhanced)',
+        'learning_phase_3_0': 'Learning Phase 3.0 (CS Focus)'
+    }
+    
+    selected_phase = st.selectbox(
+        "Choose Learning Engine:",
+        options=list(learning_phase_options.keys()),
+        index=list(learning_phase_options.keys()).index(st.session_state.selected_learning_phase),
+        format_func=lambda x: learning_phase_options[x],
+        help="Select which learning phase to use"
+    )
+    
+    # Update session state if phase changed
+    if selected_phase != st.session_state.selected_learning_phase:
+        st.session_state.selected_learning_phase = selected_phase
+        # Reset app state to restart with new phase
+        st.session_state.app_state = 'WELCOME'
+        st.success(f"Switched to {learning_phase_options[selected_phase]}!")
+        st.rerun()
+    
+    # Phase Reset Button
+    if st.button("🔄 Reset Current Phase", help="Reset and restart the current learning phase"):
+        st.session_state.app_state = 'WELCOME'
+        st.success("Phase reset! Restarting...")
+        st.rerun()
     
     # TTS Settings - Enable by default
     st.divider()
@@ -455,8 +490,10 @@ if 'app_state' not in st.session_state:
 # --- Main App Logic ---
 
 # Import phase modules
-# from pages.phases.welcome_phase import execute_welcome_phase
-# from pages.phases.concept_selection_phase import execute_concept_selection_phase
+from pages.phases.welcome_phase import execute_welcome_phase
+from pages.phases.concept_selection_phase import execute_concept_selection_phase
+from pages.phases.learning_phase import execute_learning_phase
+from pages.phases.learning_phase_2_0 import execute_learning_phase_2_0
 from pages.phases.learning_phase_3_0 import execute_learning_phase_3_0
 from pages.phases.assessment_phase import execute_assessment_phase
 from pages.phases.final_report_phase import execute_final_report_phase
@@ -464,17 +501,36 @@ from pages.phases.final_report_phase import execute_final_report_phase
 # Import shared utilities
 from pages.phases.utils.ai_functions import add_token_usage
 
-# Skip welcome phase and go directly to learning phase
+# Main App Flow
 if st.session_state.app_state == 'WELCOME':
-    st.session_state.app_state = 'LEARNING_PHASE'
-    st.rerun()
+    next_state = execute_welcome_phase()
+    if next_state:
+        st.session_state.app_state = next_state
+        st.rerun()
+
+elif st.session_state.app_state == 'CONCEPT_SELECTION':
+    next_state = execute_concept_selection_phase()
+    if next_state:
+        st.session_state.app_state = next_state
+        st.rerun()
 
 elif st.session_state.app_state == 'LEARNING_PHASE':
-    # Set predefined topic for CS learning
-    if 'current_concept' not in st.session_state or not st.session_state.current_concept:
-        st.session_state.current_concept = "Graph Algorithms"
+    # Route to the selected learning phase
+    selected_phase = st.session_state.get('selected_learning_phase', 'learning_phase_2_0')
     
-    next_state = execute_learning_phase_3_0()
+    if selected_phase == 'learning_phase':
+        next_state = execute_learning_phase()
+    elif selected_phase == 'learning_phase_2_0':
+        next_state = execute_learning_phase_2_0()
+    elif selected_phase == 'learning_phase_3_0':
+        # Set predefined topic for CS learning
+        if 'current_concept' not in st.session_state or not st.session_state.current_concept:
+            st.session_state.current_concept = "Graph Algorithms"
+        next_state = execute_learning_phase_3_0()
+    else:
+        # Default fallback
+        next_state = execute_learning_phase_2_0()
+    
     if next_state:
         st.session_state.app_state = next_state
         st.rerun()
