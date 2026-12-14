@@ -71,3 +71,26 @@ backlog/
 
 # Conversation files (user data)
 conversations/ 
+# macmini backup 2026-12-14
+.env.*
+.env*
+*.pem
+*.p8
+*.key
+*.p12
+credentials*
+*_credentials*
+secrets*
+id_rsa*
+.venv/
+node_modules/
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.h5
+*.sqlite
+*.sqlite3
+/PERPLEXITY_INTEGRATION.md
