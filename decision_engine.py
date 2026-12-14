@@ -37,6 +37,11 @@ class DecisionCategory(Enum):
     DIFFICULTY_ADJUSTMENT = "difficulty_adjustment"
     RESOURCE_SELECTION = "resource_selection"
     ASSESSMENT_TYPE = "assessment_type"
+    # New categories for Study Mode and agentic planning
+    TEACH_INTERVENTION = "teach_intervention"
+    PACED_STEP = "paced_step"
+    STUDY_MODE_SELECTION = "study_mode_selection"
+    SCAFFOLDING_LEVEL = "scaffolding_level"
 
 
 @dataclass
@@ -118,11 +123,12 @@ class RewardCalculator:
     
     def __init__(self):
         self.weights = {
-            'learning_score': 0.4,
-            'time_efficiency': 0.2,
-            'cost_efficiency': 0.2,
+            'learning_score': 0.3,
+            'time_efficiency': 0.15,
+            'cost_efficiency': 0.15,
             'student_satisfaction': 0.1,
-            'engagement': 0.1
+            'engagement': 0.1,
+            'mastery_delta': 0.2  # New: improvement in mastery level
         }
     
     def calculate_reward(self, 
@@ -130,7 +136,8 @@ class RewardCalculator:
                         time_spent: float,
                         cost: float,
                         student_satisfaction: float = 1.0,
-                        engagement_level: float = 1.0) -> float:
+                        engagement_level: float = 1.0,
+                        mastery_delta: float = 0.0) -> float:
         """
         Calculate comprehensive reward based on multiple factors.
         
@@ -140,6 +147,7 @@ class RewardCalculator:
             cost: Cost incurred
             student_satisfaction: Satisfaction score from 0 to 1
             engagement_level: Engagement level from 0 to 1
+            mastery_delta: Change in mastery level (-1 to 1)
             
         Returns:
             Calculated reward value
@@ -153,13 +161,17 @@ class RewardCalculator:
         # Calculate cost efficiency
         cost_efficiency = normalized_score / max(cost, 0.001)
         
+        # Normalize mastery delta to 0-1 range (from -1 to 1)
+        normalized_mastery_delta = (mastery_delta + 1.0) / 2.0
+        
         # Combine factors using weights
         reward = (
             self.weights['learning_score'] * normalized_score +
             self.weights['time_efficiency'] * time_efficiency +
             self.weights['cost_efficiency'] * cost_efficiency +
             self.weights['student_satisfaction'] * student_satisfaction +
-            self.weights['engagement'] * engagement_level
+            self.weights['engagement'] * engagement_level +
+            self.weights['mastery_delta'] * normalized_mastery_delta
         )
         
         return reward
@@ -198,6 +210,11 @@ class DecisionEngine:
             DecisionCategory.DIFFICULTY_ADJUSTMENT: 3,  # Easy, Medium, Hard
             DecisionCategory.RESOURCE_SELECTION: 4,  # Video, Text, Interactive, Mixed
             DecisionCategory.ASSESSMENT_TYPE: 3,  # Quiz, Essay, Project
+            # New Study Mode and agentic planning categories
+            DecisionCategory.TEACH_INTERVENTION: 4,  # Socratic, Example-first, Guided, Direct
+            DecisionCategory.PACED_STEP: 3,  # Small-step, Medium-step, Big-leap
+            DecisionCategory.STUDY_MODE_SELECTION: 7,  # Explain, Quiz, Flashcards, Practice, Review, Summarize, Plan
+            DecisionCategory.SCAFFOLDING_LEVEL: 3,  # Low, Medium, High
         }
         
         # Initialize algorithms for each category
@@ -261,13 +278,13 @@ class DecisionEngine:
     
     def make_decision(self, 
                      category: DecisionCategory,
-                     context_vector: ContextVector) -> Tuple[int, str, float]:
+                     context_vector) -> Tuple[int, str, float]:
         """
-        Make a decision for a specific category.
+        Make a decision for a specific category with flexible context input.
         
         Args:
             category: Type of decision to make
-            context_vector: Student context information
+            context_vector: Student context information (ContextVector, np.ndarray, or dict)
             
         Returns:
             Tuple of (arm_index, decision_name, cost)
@@ -282,8 +299,22 @@ class DecisionEngine:
             logger.error(f"Category {category} not found in algorithms: {list(self.algorithms.keys())}")
             raise ValueError(f"No algorithm found for category {category}")
         
-        # Convert context to vector
-        context = context_vector.to_vector().reshape(1, -1)
+        # Convert context to vector (flexible input handling)
+        if hasattr(context_vector, 'to_vector'):
+            # ContextVector object
+            context = context_vector.to_vector().reshape(1, -1)
+        elif isinstance(context_vector, np.ndarray):
+            # Already a numpy array
+            context = context_vector.reshape(1, -1)
+        elif isinstance(context_vector, (list, tuple)):
+            # List or tuple of features
+            context = np.array(context_vector, dtype=float).reshape(1, -1)
+        else:
+            # Fallback - try to create default context
+            logger.warning(f"Unknown context type: {type(context_vector)}, using default")
+            default_context = ContextVector()
+            context = default_context.to_vector().reshape(1, -1)
+        
         logger.info(f"Context vector shape: {context.shape}")
         
         # Select arm using the contextual bandit algorithm
@@ -328,6 +359,26 @@ class DecisionEngine:
             decisions = ["Quiz", "Essay", "Project"]
             costs = [0.01, 0.02, 0.03]
             return decisions[arm_index], costs[arm_index]
+        
+        elif category == DecisionCategory.TEACH_INTERVENTION:
+            decisions = ["Socratic Questioning", "Example-First Teaching", "Guided Practice", "Direct Instruction"]
+            costs = [0.02, 0.015, 0.025, 0.01]
+            return decisions[arm_index % len(decisions)], costs[arm_index % len(costs)]
+        
+        elif category == DecisionCategory.PACED_STEP:
+            decisions = ["Small Step", "Medium Step", "Big Leap"]
+            costs = [0.03, 0.02, 0.01]  # More scaffolding costs more
+            return decisions[arm_index % len(decisions)], costs[arm_index % len(costs)]
+        
+        elif category == DecisionCategory.STUDY_MODE_SELECTION:
+            decisions = ["Explain", "Quiz Me", "Flashcards", "Practice Test", "Review Mistakes", "Summarize", "Plan Lesson"]
+            costs = [0.01, 0.02, 0.015, 0.03, 0.025, 0.02, 0.04]
+            return decisions[arm_index % len(decisions)], costs[arm_index % len(costs)]
+        
+        elif category == DecisionCategory.SCAFFOLDING_LEVEL:
+            decisions = ["Low Scaffolding", "Medium Scaffolding", "High Scaffolding"]
+            costs = [0.01, 0.02, 0.03]
+            return decisions[arm_index % len(decisions)], costs[arm_index % len(costs)]
         
         else:
             # Default fallback

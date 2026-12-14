@@ -8,6 +8,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import json
 import numpy as np
+from typing import Dict, Any, List, Optional
 
 class UserDatabase:
     def __init__(self, db_path="users.db"):
@@ -140,6 +141,63 @@ class UserDatabase:
                 knowledge_score REAL DEFAULT 0.0,   -- 0-100
                 last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(user_id, subject, topic, subtopic),
+                FOREIGN KEY (user_id) REFERENCES users (id)
+            )
+        ''')
+
+        # Create student vectors table for personalization
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS student_vectors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                vector_json TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (id)
+            )
+        ''')
+        
+        # Create subject mastery table for hierarchical learning tracking
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS subject_mastery (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                subject TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                subtopic TEXT,
+                scores_json TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (id),
+                UNIQUE(user_id, subject, topic, subtopic)
+            )
+        ''')
+        
+        # Create technique effectiveness table for continual learning
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS technique_effectiveness (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                technique_id TEXT NOT NULL,
+                technique_name TEXT NOT NULL,
+                effectiveness REAL NOT NULL,
+                confidence REAL DEFAULT 0.5,
+                evidence_count INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (id),
+                UNIQUE(user_id, technique_id)
+            )
+        ''')
+        
+        # Create lesson plans table for agentic planning
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS lesson_plans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                subject TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                grade TEXT,
+                plan_json TEXT NOT NULL,
+                outcomes_json TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users (id)
             )
         ''')
@@ -660,4 +718,265 @@ class UserDatabase:
             return contexts
         except Exception as e:
             st.error(f"Error loading conversation context: {e}")
+            return []
+
+    # =============================
+    # Student Vector Management (New)
+    # =============================
+    def get_student_vector(self, username: str) -> Optional[Dict[str, Any]]:
+        """Get student base vector."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                SELECT sv.vector_json 
+                FROM student_vectors sv
+                JOIN users u ON sv.user_id = u.id
+                WHERE u.username = ?
+                ORDER BY sv.updated_at DESC
+                LIMIT 1
+            ''', (username,))
+            
+            result = cursor.fetchone()
+            conn.close()
+            
+            if result:
+                return json.loads(result[0])
+            return None
+        except Exception as e:
+            st.error(f"Error getting student vector: {e}")
+            return None
+
+    def upsert_student_vector(self, username: str, vector_dict: Dict[str, Any]) -> bool:
+        """Insert or update student vector."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Get user ID
+            cursor.execute('SELECT id FROM users WHERE username = ?', (username,))
+            user = cursor.fetchone()
+            if not user:
+                conn.close()
+                return False
+            
+            # Upsert vector
+            cursor.execute('''
+                INSERT OR REPLACE INTO student_vectors (user_id, vector_json, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+            ''', (user[0], json.dumps(vector_dict)))
+            
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            st.error(f"Error saving student vector: {e}")
+            return False
+
+    # =============================
+    # Subject Mastery Management (New)
+    # =============================
+    def get_mastery(self, username: str, subject: str, topic: str, subtopic: str = None) -> Optional[Dict[str, Any]]:
+        """Get mastery scores for a specific topic/subtopic."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                SELECT sm.scores_json 
+                FROM subject_mastery sm
+                JOIN users u ON sm.user_id = u.id
+                WHERE u.username = ? AND sm.subject = ? AND sm.topic = ? AND sm.subtopic = ?
+            ''', (username, subject, topic, subtopic))
+            
+            result = cursor.fetchone()
+            conn.close()
+            
+            if result:
+                return json.loads(result[0])
+            return None
+        except Exception as e:
+            st.error(f"Error getting mastery: {e}")
+            return None
+
+    def upsert_mastery(self, username: str, subject: str, topic: str, subtopic: str, scores_dict: Dict[str, Any]) -> bool:
+        """Insert or update mastery scores."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Get user ID
+            cursor.execute('SELECT id FROM users WHERE username = ?', (username,))
+            user = cursor.fetchone()
+            if not user:
+                conn.close()
+                return False
+            
+            # Upsert mastery
+            cursor.execute('''
+                INSERT OR REPLACE INTO subject_mastery (user_id, subject, topic, subtopic, scores_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ''', (user[0], subject, topic, subtopic, json.dumps(scores_dict)))
+            
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            st.error(f"Error saving mastery: {e}")
+            return False
+
+    # =============================
+    # Technique Effectiveness Management (New)
+    # =============================
+    def get_technique_profile(self, username: str) -> Dict[str, Any]:
+        """Get technique effectiveness profile."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                SELECT te.technique_id, te.technique_name, te.effectiveness, te.confidence, te.evidence_count
+                FROM technique_effectiveness te
+                JOIN users u ON te.user_id = u.id
+                WHERE u.username = ?
+                ORDER BY te.effectiveness DESC
+            ''', (username,))
+            
+            results = cursor.fetchall()
+            conn.close()
+            
+            techniques = []
+            for row in results:
+                techniques.append({
+                    "technique_id": row[0],
+                    "name": row[1],
+                    "effectiveness": row[2],
+                    "confidence": row[3],
+                    "evidence_count": row[4]
+                })
+            
+            return {"student_id": username, "techniques": techniques}
+        except Exception as e:
+            st.error(f"Error getting technique profile: {e}")
+            return {"student_id": username, "techniques": []}
+
+    def update_technique_effectiveness(self, username: str, technique_updates: List[Dict[str, Any]]) -> bool:
+        """Update technique effectiveness based on outcomes."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Get user ID
+            cursor.execute('SELECT id FROM users WHERE username = ?', (username,))
+            user = cursor.fetchone()
+            if not user:
+                conn.close()
+                return False
+            
+            for update in technique_updates:
+                technique_id = update.get("technique_id")
+                name = update.get("name", technique_id)
+                delta = update.get("delta", 0)
+                new_effectiveness = update.get("new_effectiveness")
+                confidence = update.get("confidence", "medium")
+                
+                # Get current values
+                cursor.execute('''
+                    SELECT effectiveness, evidence_count FROM technique_effectiveness 
+                    WHERE user_id = ? AND technique_id = ?
+                ''', (user[0], technique_id))
+                
+                current = cursor.fetchone()
+                if current:
+                    old_effectiveness = current[0]
+                    evidence_count = current[1] + 1
+                    
+                    if new_effectiveness is not None:
+                        effectiveness = new_effectiveness
+                    else:
+                        # Apply delta with exponential moving average
+                        alpha = 0.2 if confidence == "high" else 0.1 if confidence == "medium" else 0.05
+                        effectiveness = (1 - alpha) * old_effectiveness + alpha * (old_effectiveness + delta)
+                        effectiveness = max(0, min(1, effectiveness))  # Clamp to [0,1]
+                    
+                    cursor.execute('''
+                        UPDATE technique_effectiveness 
+                        SET effectiveness = ?, evidence_count = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE user_id = ? AND technique_id = ?
+                    ''', (effectiveness, evidence_count, user[0], technique_id))
+                else:
+                    # New technique
+                    effectiveness = new_effectiveness if new_effectiveness is not None else max(0, min(1, 0.5 + delta))
+                    cursor.execute('''
+                        INSERT INTO technique_effectiveness (user_id, technique_id, technique_name, effectiveness, evidence_count)
+                        VALUES (?, ?, ?, ?, 1)
+                    ''', (user[0], technique_id, name, effectiveness))
+            
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            st.error(f"Error updating technique effectiveness: {e}")
+            return False
+
+    # =============================
+    # Lesson Plan Management (New)
+    # =============================
+    def save_lesson_plan(self, username: str, subject: str, topic: str, grade: str, plan_data: Dict[str, Any]) -> bool:
+        """Save lesson plan to database."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Get user ID
+            cursor.execute('SELECT id FROM users WHERE username = ?', (username,))
+            user = cursor.fetchone()
+            if not user:
+                conn.close()
+                return False
+            
+            cursor.execute('''
+                INSERT INTO lesson_plans (user_id, subject, topic, grade, plan_json)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (user[0], subject, topic, grade, json.dumps(plan_data)))
+            
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            st.error(f"Error saving lesson plan: {e}")
+            return False
+
+    def get_recent_lesson_plans(self, username: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """Get recent lesson plans for a user."""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                SELECT lp.subject, lp.topic, lp.grade, lp.plan_json, lp.created_at
+                FROM lesson_plans lp
+                JOIN users u ON lp.user_id = u.id
+                WHERE u.username = ?
+                ORDER BY lp.created_at DESC
+                LIMIT ?
+            ''', (username, limit))
+            
+            results = cursor.fetchall()
+            conn.close()
+            
+            plans = []
+            for row in results:
+                plans.append({
+                    "subject": row[0],
+                    "topic": row[1],
+                    "grade": row[2],
+                    "plan_data": json.loads(row[3]),
+                    "created_at": row[4]
+                })
+            
+            return plans
+        except Exception as e:
+            st.error(f"Error getting lesson plans: {e}")
             return []
