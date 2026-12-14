@@ -27,6 +27,11 @@ from pages.phases.utils.ai_functions import add_token_usage, save_conversation_t
 from pages.phases.utils.session_utils import initialize_session_variables
 from pages.phases.utils.text_to_speech import add_simple_tts_button, render_tts_settings
 
+# Import new agentic components
+from pages.utils.context_builder import ContextBuilder, extract_conversation_features, update_mastery_from_outcome
+from pages.phases.utils.agentic_planner import AgenticPlanner
+from pages.phases.study_mode_interface import integrate_study_mode_with_learning_phase
+
 # Import database
 try:
     from shared_database import UserDatabase
